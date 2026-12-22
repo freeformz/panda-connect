@@ -28,11 +28,18 @@ func main() {
 	captureIdentity := flag.Bool("capture-identity", false, "read-only capture of get_version and pushall responses, allowing unknown product names")
 	captureFile := flag.String("capture-file", "", "private output path inside an ignored .secrets directory for -capture-identity")
 	captureMaxBytes := flag.Int64("capture-max-bytes", defaultCaptureMaxBytes, "maximum capture file size in bytes for -capture-identity")
+	probeStorageMode := flag.Bool("probe-storage", false, "read-only X1 Carbon FTPS probe of one approved slice; ask the owner before connecting")
+	firmware := flag.String("firmware", "", "approved OTA firmware for -probe-storage")
+	approvedSlice := flag.String("approved-slice", "", "owner-approved existing slice, as an absolute FTPS path, for -probe-storage")
+	approvedJobReport := flag.String("approved-job-report", "", "file holding one owner-approved raw MQTT job report, compared offline by -probe-storage")
 	flag.Parse()
-	captureFlagSet := false
+	captureFlagSet, storageFlagSet := false, false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "capture-file" || f.Name == "capture-max-bytes" {
+		switch f.Name {
+		case "capture-file", "capture-max-bytes":
 			captureFlagSet = true
+		case "firmware", "approved-slice", "approved-job-report":
+			storageFlagSet = true
 		}
 	})
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -41,8 +48,23 @@ func main() {
 	switch {
 	case *inspect && *captureIdentity:
 		err = fmt.Errorf("-inspect-certificate and -capture-identity cannot be used together")
+	case *probeStorageMode && (*inspect || *captureIdentity):
+		err = fmt.Errorf("-probe-storage cannot be combined with -inspect-certificate or -capture-identity")
 	case captureFlagSet && !*captureIdentity:
 		err = fmt.Errorf("-capture-file and -capture-max-bytes require -capture-identity")
+	case storageFlagSet && !*probeStorageMode:
+		err = fmt.Errorf("-firmware, -approved-slice and -approved-job-report require -probe-storage")
+	case *probeStorageMode:
+		err = runStorageProbe(ctx, storageProbeOptions{
+			address:   *address,
+			serial:    *serial,
+			codeFile:  *codeFile,
+			pin:       *pin,
+			firmware:  *firmware,
+			slice:     *approvedSlice,
+			jobReport: *approvedJobReport,
+			open:      openX1CStorage,
+		}, os.Stdout)
 	case *inspect:
 		err = inspectCertificate(ctx, *address)
 	case *captureIdentity:

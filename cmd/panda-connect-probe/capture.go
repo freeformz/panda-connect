@@ -279,111 +279,20 @@ func runCapture(ctx context.Context, opts captureOptions, out io.Writer) error {
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancelHandshake()
 
-	done := make(chan struct{})
-	var stopOnce sync.Once
-	stop := func() { stopOnce.Do(func() { close(done) }) }
-	abortErr := make(chan error, 1)
-	fail := func(err error) {
-		select {
-		case abortErr <- err:
-		default:
-		}
-		stop()
-	}
-
-	incoming := make(chan capturedFrame, captureQueueSize)
-	reportTopic := "device/" + opts.serial + "/report"
-
-	var sequence atomic.Uint64
-	var seed [4]byte
-	_, _ = rand.Read(seed[:])
-	sequence.Store(uint64(binary.BigEndian.Uint32(seed[:]) & 0x3fffffff))
-
-	mqttOpts := mqtt.NewClientOptions().AddBroker("ssl://" + address).
-		SetClientID("panda-connect-probe-" + rand.Text()[:12]).SetUsername("bblp").SetPassword(code).
-		SetTLSConfig(tlsConfig).SetProtocolVersion(4).SetCleanSession(true).
-		SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(handshakeTimeout).
-		SetWriteTimeout(handshakeTimeout).SetKeepAlive(30 * time.Second).SetPingTimeout(10 * time.Second).
-		SetOrderMatters(true)
-	mqttOpts.SetCustomOpenConnectionFn(func(_ *url.URL, _ mqtt.ClientOptions) (net.Conn, error) {
-		dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: handshakeTimeout}, Config: tlsConfig}
-		conn, err := dialer.DialContext(handshakeCtx, "tcp", address)
-		if err != nil {
-			return nil, err
-		}
-		return &mqttwire.Conn{Conn: conn}, nil
-	})
-	mqttOpts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { stop() })
-	mqttOpts.SetDefaultPublishHandler(func(_ mqtt.Client, msg mqtt.Message) {
-		if msg.Topic() != reportTopic || msg.Retained() {
-			return
-		}
-		if len(msg.Payload()) > mqttwire.MaxPayloadBytes {
-			fail(errors.New("printer sent an oversized MQTT payload"))
-			return
-		}
-		frame := append([]byte(nil), msg.Payload()...)
-		select {
-		case incoming <- capturedFrame{data: frame, at: time.Now().UTC()}:
-		case <-done:
-		default:
-			fail(errors.New("capture queue overflowed before frames could be recorded"))
-		}
-	})
-
-	client := mqtt.NewClient(mqttOpts)
-	defer client.Disconnect(0)
-
-	if err := awaitToken(handshakeCtx, client.Connect()); err != nil {
+	reports, err := openProbeReports(handshakeCtx, address, opts.serial, code, tlsConfig, handshakeTimeout)
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("MQTT connection failed; check network, credentials and certificate: %w", err)
+		return err
 	}
-	if err := awaitToken(handshakeCtx, client.Subscribe(reportTopic, 0, nil)); err != nil {
+	defer reports.client.Disconnect(0)
+	identity, versionFrame, err := reports.identify(handshakeCtx)
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("cannot subscribe to printer telemetry")
-	}
-	if err := publishReadOnlyCommand(handshakeCtx, client, opts.serial, &sequence, "info", "get_version"); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("cannot request printer identity")
-	}
-
-	var identity captureIdentity
-	var versionFrame capturedFrame
-	for {
-		select {
-		case frame := <-incoming:
-			if !json.Valid(frame.data) {
-				return errors.New("printer sent malformed JSON during identification")
-			}
-			id, found, err := validateCaptureIdentity(frame.data, opts.serial)
-			if err != nil {
-				return err
-			}
-			if !found {
-				continue
-			}
-			identity = id
-			versionFrame = frame
-		case <-handshakeCtx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("printer identity timed out: %w", handshakeCtx.Err())
-		case <-done:
-			select {
-			case err := <-abortErr:
-				return err
-			default:
-				return errors.New("printer disconnected during identification")
-			}
-		}
-		break
+		return err
 	}
 
 	meta := captureMetaRecord{
@@ -415,7 +324,7 @@ func runCapture(ctx context.Context, opts captureOptions, out io.Writer) error {
 	// Preserve the capture file from this point on; serial verification has succeeded and valid JSONL is on disk.
 	writer.keep = true
 
-	if err := publishReadOnlyCommand(handshakeCtx, client, opts.serial, &sequence, "pushing", "pushall"); err != nil {
+	if err := reports.publish(handshakeCtx, "pushing", "pushall"); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -434,14 +343,14 @@ captureLoop:
 		case <-timer.C:
 			summary.StopReason = "duration"
 			break captureLoop
-		case <-done:
+		case <-reports.done:
 			select {
-			case err := <-abortErr:
+			case err := <-reports.abortErr:
 				return err
 			default:
 				return errors.New("printer session ended")
 			}
-		case frame := <-incoming:
+		case frame := <-reports.incoming:
 			if !json.Valid(frame.data) {
 				return errors.New("printer sent malformed JSON frame")
 			}
@@ -455,7 +364,7 @@ captureLoop:
 		}
 	}
 
-	client.Disconnect(0)
+	reports.client.Disconnect(0)
 	summary.Bytes = writer.written
 	if err := writer.close(); err != nil {
 		return err
@@ -466,6 +375,116 @@ captureLoop:
 		}
 	}
 	return nil
+}
+
+// probeReports is one pinned MQTT connection that queues the unretained reports on the requested serial's topic.
+type probeReports struct {
+	client   mqtt.Client
+	serial   string
+	sequence atomic.Uint64
+	incoming chan capturedFrame
+	done     chan struct{}
+	abortErr chan error
+	stopOnce sync.Once
+}
+
+func (r *probeReports) stop() { r.stopOnce.Do(func() { close(r.done) }) }
+
+func (r *probeReports) fail(err error) {
+	select {
+	case r.abortErr <- err:
+	default:
+	}
+	r.stop()
+}
+
+// openProbeReports connects and subscribes without publishing anything. The caller disconnects r.client.
+func openProbeReports(ctx context.Context, address, serial, code string, tlsConfig *tls.Config, timeout time.Duration) (*probeReports, error) {
+	r := &probeReports{serial: serial, incoming: make(chan capturedFrame, captureQueueSize), done: make(chan struct{}), abortErr: make(chan error, 1)}
+	reportTopic := "device/" + serial + "/report"
+
+	var seed [4]byte
+	_, _ = rand.Read(seed[:])
+	r.sequence.Store(uint64(binary.BigEndian.Uint32(seed[:]) & 0x3fffffff))
+
+	mqttOpts := mqtt.NewClientOptions().AddBroker("ssl://" + address).
+		SetClientID("panda-connect-probe-" + rand.Text()[:12]).SetUsername("bblp").SetPassword(code).
+		SetTLSConfig(tlsConfig).SetProtocolVersion(4).SetCleanSession(true).
+		SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(timeout).
+		SetWriteTimeout(timeout).SetKeepAlive(30 * time.Second).SetPingTimeout(10 * time.Second).
+		SetOrderMatters(true)
+	mqttOpts.SetCustomOpenConnectionFn(func(_ *url.URL, _ mqtt.ClientOptions) (net.Conn, error) {
+		dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: tlsConfig}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		return &mqttwire.Conn{Conn: conn}, nil
+	})
+	mqttOpts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { r.stop() })
+	mqttOpts.SetDefaultPublishHandler(func(_ mqtt.Client, msg mqtt.Message) {
+		if msg.Topic() != reportTopic || msg.Retained() {
+			return
+		}
+		if len(msg.Payload()) > mqttwire.MaxPayloadBytes {
+			r.fail(errors.New("printer sent an oversized MQTT payload"))
+			return
+		}
+		frame := append([]byte(nil), msg.Payload()...)
+		select {
+		case r.incoming <- capturedFrame{data: frame, at: time.Now().UTC()}:
+		case <-r.done:
+		default:
+			r.fail(errors.New("capture queue overflowed before frames could be recorded"))
+		}
+	})
+
+	r.client = mqtt.NewClient(mqttOpts)
+	if err := awaitToken(ctx, r.client.Connect()); err != nil {
+		r.client.Disconnect(0)
+		return nil, fmt.Errorf("MQTT connection failed; check network, credentials and certificate: %w", err)
+	}
+	if err := awaitToken(ctx, r.client.Subscribe(reportTopic, 0, nil)); err != nil {
+		r.client.Disconnect(0)
+		return nil, errors.New("cannot subscribe to printer telemetry")
+	}
+	return r, nil
+}
+
+// identify sends get_version and waits for the single OTA module carrying the requested serial.
+func (r *probeReports) identify(ctx context.Context) (captureIdentity, capturedFrame, error) {
+	if err := r.publish(ctx, "info", "get_version"); err != nil {
+		return captureIdentity{}, capturedFrame{}, errors.New("cannot request printer identity")
+	}
+	for {
+		select {
+		case frame := <-r.incoming:
+			if !json.Valid(frame.data) {
+				return captureIdentity{}, capturedFrame{}, errors.New("printer sent malformed JSON during identification")
+			}
+			id, found, err := validateCaptureIdentity(frame.data, r.serial)
+			if err != nil {
+				return captureIdentity{}, capturedFrame{}, err
+			}
+			if found {
+				return id, frame, nil
+			}
+		case <-ctx.Done():
+			return captureIdentity{}, capturedFrame{}, fmt.Errorf("printer identity timed out: %w", ctx.Err())
+		case <-r.done:
+			select {
+			case err := <-r.abortErr:
+				return captureIdentity{}, capturedFrame{}, err
+			default:
+				return captureIdentity{}, capturedFrame{}, errors.New("printer disconnected during identification")
+			}
+		}
+	}
+}
+
+// publish sends one of the two read-only requests; everything else is refused.
+func (r *probeReports) publish(ctx context.Context, section, command string) error {
+	return publishReadOnlyCommand(ctx, r.client, r.serial, &r.sequence, section, command)
 }
 
 func recordFrame(writer *captureWriter, summary *captureSummary, frame capturedFrame) error {

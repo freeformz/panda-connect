@@ -38,6 +38,7 @@ type fakeProbePrinter struct {
 	unexpectedErr []string
 	preVersion    [][]byte
 	version       []byte
+	postVersion   [][]byte // sent after the version reply, before any pushall
 	statusFrames  [][]byte
 	otherFrames   [][]byte
 	sendRetained  []byte
@@ -187,6 +188,7 @@ func (p *fakeProbePrinter) serve(c *fakeProbeConn) {
 				p.commands = append(p.commands, "info.get_version")
 				pre := append([][]byte(nil), p.preVersion...)
 				ver := append([]byte(nil), p.version...)
+				post := append([][]byte(nil), p.postVersion...)
 				retained := append([]byte(nil), p.sendRetained...)
 				wrong := append([]byte(nil), p.wrongTopic...)
 				p.mu.Unlock()
@@ -201,6 +203,9 @@ func (p *fakeProbePrinter) serve(c *fakeProbeConn) {
 				}
 				if len(ver) > 0 {
 					_ = p.publish(c, "device/"+p.serial+"/report", false, ver)
+				}
+				for _, frame := range post {
+					_ = p.publish(c, "device/"+p.serial+"/report", false, frame)
 				}
 			} else if push, ok := command["pushing"]; ok && push.Command == "pushall" {
 				p.mu.Lock()
