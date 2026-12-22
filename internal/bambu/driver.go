@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"strconv"
@@ -150,10 +151,12 @@ func (d *Driver) Baseline() connectorapi.Set {
 // Connect authenticates, checks the reported identity and waits for initial telemetry.
 // ctx bounds the handshake, not the lifetime of the returned session.
 func (d *Driver) Connect(ctx context.Context, endpoint connectorapi.Endpoint, profile connectorapi.Set) (connectorapi.Session, error) {
-	return d.connect(ctx, endpoint, profile, d.Baseline(), "")
+	return d.connect(ctx, endpoint, profile, nil)
 }
 
-func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, profile, ceiling connectorapi.Set, allowedProduct string) (connectorapi.Session, error) {
+// connect dials for this driver, or, with x1c set, for the X1C monitor: only an X1C, granted status refresh, with
+// card browsing added where x1c allows it.
+func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, profile connectorapi.Set, x1c *X1CMonitor) (connectorapi.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -178,6 +181,12 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		return nil, InvalidConfig.New(err.Error())
 	}
 	s := newSession(d.timeout, d.staleAfter, serial, nil, d.log)
+	if x1c != nil {
+		// Set before run starts, which needs it to parse the first report.
+		s.jobPath = func(firmware connectorapi.FirmwareLabel) func(string) (string, bool) {
+			return x1c.jobPathFor(firmware, endpoint.Options, profile)
+		}
+	}
 	// Stay within signed 32-bit firmware parsers while avoiding predictable
 	// sequence reuse on reconnect (including from late command replies).
 	var seed [4]byte
@@ -240,7 +249,7 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		if answer.err != nil {
 			return nil, answer.err
 		}
-		if allowedProduct != "" && (answer.model.product != allowedProduct || !answer.model.monitorOnly()) {
+		if x1c != nil && (answer.model.product != X1CProductName || !answer.model.monitorOnly()) {
 			return nil, DeviceUnreachable.New("the reported printer model is not allowed by this monitor profile")
 		}
 		s.identity = answer.identity
@@ -250,11 +259,12 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 	case <-s.done:
 		return nil, DeviceUnreachable.New("printer disconnected during identification")
 	}
-	s.caps = model.capabilities().Intersect(ceiling).Intersect(profile)
-	if allowedProduct != "" {
-		s.caps = s.caps.Intersect(X1CBaseline())
+	ceiling := d.Baseline()
+	if x1c != nil {
+		ceiling = X1CBaseline()
 	}
-	if model.storage && allowedProduct == "" {
+	s.caps = model.capabilities().Intersect(ceiling).Intersect(profile)
+	if model.storage && x1c == nil {
 		s.storage, err = storageEndpoint(address, endpoint.Options, tlsConfig)
 		if err != nil {
 			return nil, err
@@ -263,7 +273,7 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 			delete(s.caps, connectorapi.VerbFileUpload)
 		}
 	}
-	if model.dispatch && allowedProduct == "" {
+	if model.dispatch && x1c == nil {
 		s.approvals, err = loadApprovals(endpoint.Options["print_manifest_file"])
 		if err != nil {
 			return nil, err
@@ -285,8 +295,16 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		return nil, DeviceUnreachable.New("printer disconnected before initial telemetry")
 	}
 	success = true
-	if model.monitorOnly() || allowedProduct != "" {
-		return monitorSession{Session: s, CountsLink: s, ReportsProbe: s}, nil
+	if model.monitorOnly() || x1c != nil {
+		monitor := monitorSession{Session: s, CountsLink: s, ReportsProbe: s}
+		if x1c != nil {
+			if files, grant := x1c.storageFor(s, address, endpoint.Options, profile); files != nil {
+				// Nothing else reads the set before the session is returned.
+				maps.Copy(s.caps, grant)
+				return x1cStorageSession{monitorSession: monitor, Filesystem: files}, nil
+			}
+		}
+		return monitor, nil
 	}
 	return s, nil
 }

@@ -50,7 +50,15 @@ func TestX1CMonitorContractOverWire(t *testing.T) {
 
 func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 	base := X1CBaseline()
-	if len(base) != 1 || !base.Has(VerbSendStateInfo) {
+	want := connectorapi.Set{
+		VerbSendStateInfo:             {Flag: true},
+		connectorapi.VerbSendInfo:     {Flag: true},
+		connectorapi.VerbSendFileInfo: {Flag: true},
+		connectorapi.ArgumentKey(connectorapi.VerbSendFileInfo, "path"): {
+			Flag: true, Kind: connectorapi.KindString, HasLimit: true, Limit: 1024,
+		},
+	}
+	if !reflect.DeepEqual(base, want) {
 		t.Fatalf("unexpected X1C baseline: %v", base)
 	}
 	// Returned baseline must be a fresh copy.
@@ -70,8 +78,9 @@ func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 		t.Fatalf("unexpected dialect models: %+v", d.Models)
 	}
 	for _, state := range d.States.States {
-		if !reflect.DeepEqual(state.Accepts, []connectorapi.Capability{VerbSendStateInfo}) {
-			t.Fatalf("state %s accepts %v, want only %s", state.Name, state.Accepts, VerbSendStateInfo)
+		want := []connectorapi.Capability{VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo}
+		if !reflect.DeepEqual(state.Accepts, want) {
+			t.Fatalf("state %s accepts %v, want %v", state.Name, state.Accepts, want)
 		}
 	}
 	for _, tr := range d.States.Transitions {
@@ -100,7 +109,7 @@ func TestX1CMonitorConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rejected %s: %v", raw, err)
 		}
-		if caps := d.(connectorapi.Outbound).Baseline(); len(caps) != 1 || !caps.Has(VerbSendStateInfo) {
+		if caps := d.(connectorapi.Outbound).Baseline(); !reflect.DeepEqual(caps, X1CBaseline()) {
 			t.Fatalf("unexpected baseline for %s: %v", raw, caps)
 		}
 	}

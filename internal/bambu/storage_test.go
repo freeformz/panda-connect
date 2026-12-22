@@ -26,6 +26,7 @@ type fakeFTPS struct {
 	files         map[string][]byte
 	connections   []net.Conn
 	listeners     []net.Listener
+	verbs         []string // Every command received, guarded by mu.
 	wg            sync.WaitGroup
 	badSize, drop atomic.Bool
 	requests      atomic.Uint64
@@ -109,6 +110,9 @@ func (f *fakeFTPS) serve(t *testing.T, c net.Conn, cfg *tls.Config) {
 		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
 		command, arg, _ := strings.Cut(line, " ")
 		f.requests.Add(1)
+		f.mu.Lock()
+		f.verbs = append(f.verbs, command)
+		f.mu.Unlock()
 		switch command {
 		case "USER":
 			write("331 password required")

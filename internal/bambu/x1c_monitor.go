@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
@@ -15,14 +16,21 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.1.0")
+	X1CModuleVersion = extension.Version("0.1.1")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
 
-// X1CBaseline returns the read-only capability ceiling for the X1C monitor module.
+// X1CBaseline returns the capability ceiling module.yaml declares for the X1C monitor module: status refresh and the
+// two file reads.
+//
+// It names the reads even while storage is off, so it is not what a session grants: only a session eligible for storage
+// gets them. Stock host beta.4 advertises the whole declared baseline for every session regardless, because driverwire
+// forwards no ReportsProbe (https://github.com/prusa3d/prusa-connect/issues/247).
 func X1CBaseline() connectorapi.Set {
-	return connectorapi.Set{VerbSendStateInfo: {Flag: true}}
+	baseline := connectorapi.Set{VerbSendStateInfo: {Flag: true}}
+	maps.Copy(baseline, x1cReadCapabilities())
+	return baseline
 }
 
 // X1CDialect returns the X1C-only read-only dialect matching module.yaml.
@@ -33,7 +41,9 @@ func X1CDialect() connectorapi.Dialect {
 		set.States = append(set.States, connectorapi.DeviceState{
 			Name:        connectorapi.StateName(name),
 			DisplayName: name,
-			Accepts:     []connectorapi.Capability{VerbSendStateInfo},
+			Accepts: []connectorapi.Capability{
+				VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo,
+			},
 		})
 		for _, next := range names {
 			if name != next {
@@ -55,7 +65,11 @@ func X1CDialect() connectorapi.Dialect {
 
 // X1CMonitor is an outbound driver restricted to read-only X1 Carbon monitoring.
 type X1CMonitor struct {
-	driver *Driver
+	driver          *Driver
+	readOnlyStorage bool
+	storageRoots    map[string]string // Exact OTA firmware to verified card root.
+	jobPrefixes     map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
+	openStorage     func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
 }
 
 var _ connectorapi.Outbound = (*X1CMonitor)(nil)
@@ -63,8 +77,9 @@ var _ connectorapi.Outbound = (*X1CMonitor)(nil)
 // NewX1C constructs an X1C-only monitor driver with strict settings decoding.
 func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	cfg := struct {
-		Timeout    string `json:"timeout"`
-		StaleAfter string `json:"stale_after"`
+		Timeout         string `json:"timeout"`
+		StaleAfter      string `json:"stale_after"`
+		ReadOnlyStorage bool   `json:"read_only_storage"`
 	}{}
 	if raw := bytes.TrimSpace(spec.Config); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -92,15 +107,24 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	if spec.Logger != nil {
 		d.log = spec.Logger
 	}
-	return &X1CMonitor{driver: d}, nil
+	monitor := newX1CMonitor(d)
+	monitor.readOnlyStorage = cfg.ReadOnlyStorage
+	return monitor, nil
 }
 
 // NewX1CDriver constructs an X1C-only monitor driver with a bounded timeout.
 func NewX1CDriver(timeout time.Duration) *X1CMonitor {
-	return &X1CMonitor{driver: NewDriver(timeout)}
+	return newX1CMonitor(NewDriver(timeout))
 }
 
-// Baseline returns the monitor-only capability ceiling.
+func newX1CMonitor(driver *Driver) *X1CMonitor {
+	return &X1CMonitor{
+		driver: driver, storageRoots: x1cVerifiedStorageRoots(), jobPrefixes: x1cVerifiedJobPrefixes(),
+		openStorage: openX1CFTPS,
+	}
+}
+
+// Baseline returns X1CBaseline whatever the settings, matching module.yaml.
 func (d *X1CMonitor) Baseline() connectorapi.Set {
 	return X1CBaseline()
 }
@@ -110,7 +134,7 @@ func (d *X1CMonitor) Connect(ctx context.Context, endpoint connectorapi.Endpoint
 	if err := validateX1CEndpointOptions(endpoint.Options); err != nil {
 		return nil, err
 	}
-	return d.driver.connect(ctx, endpoint, profile, X1CBaseline(), X1CProductName)
+	return d.driver.connect(ctx, endpoint, profile, d)
 }
 
 func validateX1CEndpointOptions(options map[string]string) error {

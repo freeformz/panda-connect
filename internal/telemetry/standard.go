@@ -15,6 +15,9 @@ type StandardOptions struct {
 	PackedTemps           bool
 	X1CAMS                bool
 	UnpackedChamberTemp   bool
+	// JobPath, when set, maps a raw gcode_file to the only job path to publish, or reports false to publish none. Nil
+	// publishes the raw value without its leading slash, which is not a storage path.
+	JobPath func(raw string) (string, bool)
 }
 
 // Standard projects the shared read-only fields. Only single-nozzle
@@ -226,8 +229,12 @@ func (t *Standard) Parse(frame []byte) (patches []connectorapi.StatePatch, full,
 	} else if replace || p.Name != nil {
 		put(connectorapi.JobDisplayPath, nil)
 	}
-	if p.File != nil && strings.TrimPrefix(*p.File, "/") != "" {
-		put(connectorapi.JobPathPath, strings.TrimPrefix(*p.File, "/"))
+	var jobPath string
+	if p.File != nil {
+		jobPath = t.jobPath(*p.File)
+	}
+	if jobPath != "" {
+		put(connectorapi.JobPathPath, jobPath)
 	} else if replace || p.File != nil {
 		put(connectorapi.JobPathPath, nil)
 	}
@@ -257,6 +264,16 @@ func (t *Standard) Parse(frame []byte) (patches []connectorapi.StatePatch, full,
 		put(connectorapi.JobStatePath, state)
 	}
 	return patches, full, true, nil
+}
+
+func (t *Standard) jobPath(raw string) string {
+	if t.config.JobPath == nil {
+		return strings.TrimPrefix(raw, "/")
+	}
+	if mapped, ok := t.config.JobPath(raw); ok {
+		return mapped
+	}
+	return ""
 }
 
 func applyPacked(word *uint32, current, target **numeric) {

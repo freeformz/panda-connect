@@ -59,6 +59,8 @@ type Session struct {
 	life                context.Context
 	cancelLife          context.CancelFunc
 	approvals           map[string]PrintApproval
+	// jobPath, when set, selects the job path mapping for the identified firmware. run reads it once.
+	jobPath func(connectorapi.FirmwareLabel) func(string) (string, bool)
 }
 
 var (
@@ -220,7 +222,11 @@ func (s *Session) run() {
 				if model.rackInventory {
 					parse = (&telemetry.H3C{}).Parse
 				} else {
-					parse = telemetry.NewStandard(model.monitor).Parse
+					options := model.monitor
+					if s.jobPath != nil {
+						options.JobPath = s.jobPath(answer.identity.Firmware)
+					}
+					parse = telemetry.NewStandard(options).Parse
 				}
 				continue
 			}

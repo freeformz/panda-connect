@@ -18,7 +18,7 @@ connection, the Bambu Connect app, or a local Prusa Connect checkout. The
 | --- | --- |
 | H3C (`01.01.03.00`) | Live monitoring, PrintTool and AMS 3H inventory, FTPS browsing, and H.264 video over WebRTC. The live API returned control descriptors and rejected invalid inputs. Valid controls, uploads, and print starts have only been tested with a printer fake. |
 | A1 mini (`01.07.02.00`) and P2S (`01.02.00.00`) | Read-only monitoring tested with fakes. The firmware versions come from fixtures. |
-| X1 Carbon (`01.12.01.00`) | Live read-only monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. See [X1 Carbon status](#x1-carbon-status). |
+| X1 Carbon (`01.12.01.00`) | Live read-only monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. [Storage and previews](#x1-carbon-storage-and-previews) verified with a standalone read-only probe; module access remains disabled. |
 | A1, A2L, P1P, P1S, X1, X1E, X2D, H2S, H2D, H2D Pro, H2C | Read-only profiles with synthetic handshake coverage. Monitoring is unverified. |
 
 Read-only profiles report printer state, nozzle and bed readings, and error
@@ -230,28 +230,85 @@ disconnect while paused and server restarts during printing and after completion
 The repository includes reduced synthetic fixtures for the driver replay tests,
 not raw captures or a stock server installation.
 
-Status refresh is the only command. This module does not expose printer storage,
-thumbnails, uploads, camera feeds, print controls or filament usage counters.
+Status refresh is the only command. No session of the shipped module can browse
+printer storage or fetch thumbnails ([see below](#x1-carbon-storage-and-previews)),
+and it has no uploads, camera feeds, print controls or filament usage counters.
 AMS material readings are not spool assignments. Stock beta.4 uses the module's
 baseline directly, so the UI can report that no capability profile matched
 even while monitoring works.
 
+### X1 Carbon storage and previews
+
+**No X1C firmware is approved for storage.** The module setting `read_only_storage` defaults to `false`.
+Even `true` leaves the shipped module monitoring-only, because its table of verified firmware is empty.
+Before storage can be enabled, verify an exact firmware and card root. A session gets the two storage reads
+(`send_info` and `send_file_info`) only with the setting on, a matching X1C identity on that firmware, an
+approved leaf fingerprint (CA-only monitoring isn't enough) and a connect profile granting both. An MQTT job
+path prefix needs separate verification. Never infer it from a display name or the latest file. Tests inject
+synthetic firmware mappings; they are not endpoint options.
+
+**Stock beta.4 advertising limitation.** The module manifest and dialect declare both reads so that an
+eligible session can be granted them. Stock Prusa Connect `0.1.0-beta.4` applies a module's whole declared
+baseline to every session instead of the narrower per-printer set, so its API advertises `send_info` and
+`send_file_info` for every X1 Carbon, including with storage off. The driver still enforces eligibility: an
+ineligible session has no file interface, its storage requests are refused with `CAPABILITY_NOT_SUPPORTED`
+and no FTPS connection is made. This is tracked in
+[prusa3d/prusa-connect#247](https://github.com/prusa3d/prusa-connect/issues/247) and does not block a release.
+
+**Live probe on `01.12.01.00` (LAN-only).** The standalone probe verified the pinned certificate, TLS 1.2,
+protected passive data transfers with EPSV and session resumption, a root listing, and retrieval of a 65,091-byte
+`.gcode.3mf` slice. It validated a 512 × 512 `Metadata/plate_1.png` in memory. This verifies access to one
+file, not permission to expose the entire root. The finished job reported an internal plate G-code path,
+not an archive path. A matching plate number alone cannot identify the job's archive.
+
+The reader opens implicit FTPS on the MQTT host's port 990 only on demand. It requires the approved
+certificate before login, private passive data connections to the control peer and TLS session resumption.
+It checks exact parent listings under the verified root. A connection or login failure is not an empty card.
+The no-card response still needs hardware verification; the reader does not infer it from an FTP error.
+Directory browsing never downloads files. Limits per operation: 10 seconds, eight path segments below
+`sdcard`, 1,000 entries and 256 KiB per listing, 768 KiB serialized reply including base64.
+
+For a single `.gcode.3mf` request, the reader can inspect up to 16 MiB in memory for an unambiguous
+`Metadata/plate_N.png` (512 KiB, one megapixel, 2,048 pixels per side). It skips ambiguous multi-plate
+previews and never extracts files to disk. Jobs can request a thumbnail by path. The beta.4 Files view
+filters by printable extension and skips `.gcode.3mf`; preview support does not make these files printable.
+
+**Hardware verification is separate.** Only with explicit permission, use `panda-connect-probe -probe-storage`
+with the existing `-address`, `-serial`, `-access-code-file` and `-tls-fingerprint` options, `-firmware` set
+to the expected OTA version, and `-approved-slice` set to one owner-selected absolute FTPS slice path.
+Use a printer that is `IDLE`, or `FINISH` after a successful print with its heaters switched off. A `FINISH`
+report must arrive after the probe requests state and explicitly carry `mc_percent` 100, `mc_remaining_time` 0,
+`bed_target_temper` 0, `nozzle_target_temper` 0, `print_error` 0 and an empty `hms` list; `err`, `ap_err`,
+`mc_err` and `mc_print_error_code` must be zero if present. Anything else is refused. The probe verifies identity
+and printer state over MQTT, lists only the path's ancestors, and reads that slice. Optionally supply
+`-approved-job-report` with a private file containing one previously approved MQTT JSON frame (up to 256 KiB)
+to compare its `print.gcode_file` with the slice. A basename match is not a verified path. The JSON report
+omits credentials, printer identifiers, paths, listings and pictures.
+Keep the command line private. Stop on pin mismatch; never enroll a new pin from the probe. A successful
+probe does not enable the module. To roll back, set `read_only_storage` to `false` and reconnect; verify
+that storage requests are refused and no FTPS connections are made. Stock beta.4 keeps advertising the reads.
+
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.1.0`, license
+- **Module identity:** short name `panda-connect`, version `0.1.1`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
 - **Narrowed contract:** both `cmd/panda-connect-module/module.yaml`
   (`driver.dialect` / `driver.baseline`) and `internal/bambu.X1CMonitor` allow
   only model `X1 Carbon` (exact `ota.product_name` `Bambu Lab X1-Carbon`) and
-  only verb `core.command.send_state_info`. All 7 normalized states declare
-  only autonomous transitions and accept only `core.command.send_state_info`.
+  declare `core.command.send_state_info`, `core.command.send_info` and
+  `core.command.send_file_info` as the ceiling. A session gets only status
+  refresh unless it is [eligible for storage](#x1-carbon-storage-and-previews),
+  which none is on the shipped module. All 7 normalized states declare
+  only autonomous transitions and accept those three verbs.
   H3C, A1 mini, P2S, unhyphenated `Bambu Lab X1 Carbon`, and unknown models are
-  refused after `get_version` before `pushall`. Control, storage, and transfer
-  verbs and interfaces (`Filesystem`, `FileManager`, `Transfers`) are omitted.
+  refused after `get_version` before `pushall`. Control and transfer verbs and
+  interfaces (`FileManager`, `Transfers`) are omitted; `Filesystem` is exposed
+  only by an eligible session.
 - **Module settings (`options`):** optional `timeout` (`duration`, default
-  `15s`) and `stale_after` (`duration`, default `2m0s`). Unknown fields and
+  `15s`), `stale_after` (`duration`, default `2m0s`) and `read_only_storage`
+  (`bool`, default `false`, currently gated off). Unknown fields and
   non-positive durations are rejected. Diagnostics log only to stderr; stdout
   carries only the wire handshake and RPC stream.
 - **Allowed endpoint options:** `serial`, `access_code_file`, `tls_fingerprint`
@@ -297,7 +354,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/module.yaml`
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.1.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.1.1.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

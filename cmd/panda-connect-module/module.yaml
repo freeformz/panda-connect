@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.1.0
+version: 0.1.1
 license: AGPL-3.0-only
 contract_major: 1
 require:
@@ -17,6 +17,12 @@ options:
     type: duration
     default: 2m0s
     summary: End the session if no printer telemetry arrives within this time.
+  - key: read_only_storage
+    type: bool
+    default: "false"
+    summary: >-
+      Opt in to read-only card browsing. Enables nothing yet: no X1 Carbon firmware is verified. Stock host beta.4
+      advertises the file reads on every session regardless of this setting.
 platforms:
   - linux_arm64
 title: Panda Connect (X1 Carbon Monitor)
@@ -38,30 +44,44 @@ driver:
           display_name: IDLE
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: BUSY
           display_name: BUSY
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: PRINTING
           display_name: PRINTING
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: PAUSED
           display_name: PAUSED
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: FINISHED
           display_name: FINISHED
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: ERROR
           display_name: ERROR
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: UNKNOWN
           display_name: UNKNOWN
           accepts:
             - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
       transitions:
         - from: IDLE
           to: BUSY
@@ -147,6 +167,18 @@ driver:
           to: FINISHED
         - from: UNKNOWN
           to: ERROR
+  # This and the dialect are the ceiling, not what a session grants: the driver adds the two file reads only to a session
+  # that may browse storage. Stock host beta.4 still advertises them for every session
+  # (https://github.com/prusa3d/prusa-connect/issues/247).
   baseline:
     core.command.send_state_info:
       flag: true
+    core.command.send_info:
+      flag: true
+    core.command.send_file_info:
+      flag: true
+    core.command.send_file_info#path:
+      flag: true
+      kind: string
+      has_limit: true
+      limit: 1024

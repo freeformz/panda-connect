@@ -104,7 +104,8 @@ func TestModuleManifest(t *testing.T) {
 	if err := dec.Decode(&baseline); err != nil {
 		t.Fatalf("strict decode driver.baseline: %v", err)
 	}
-	if len(baseline.Verbs()) != 1 || !baseline.Has(bambu.VerbSendStateInfo) {
+	if len(baseline.Verbs()) != 3 || !baseline.Has(bambu.VerbSendStateInfo) ||
+		!baseline.Has(connectorapi.VerbSendInfo) || !baseline.Has(connectorapi.VerbSendFileInfo) {
 		t.Fatalf("unexpected driver.baseline: %v", baseline)
 	}
 	if !reflect.DeepEqual(baseline, bambu.X1CBaseline()) {
@@ -114,6 +115,7 @@ func TestModuleManifest(t *testing.T) {
 	wantOpts := []extension.Option{
 		{Key: "timeout", Type: extension.OptionDuration, Default: bambu.DefaultTimeout.String()},
 		{Key: "stale_after", Type: extension.OptionDuration, Default: "2m0s"},
+		{Key: "read_only_storage", Type: extension.OptionBool, Default: "false"},
 	}
 	if len(held.Options) != len(wantOpts) {
 		t.Fatalf("options = %+v, want %d entries", held.Options, len(wantOpts))
@@ -201,14 +203,15 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}
 
 	// Bad settings must fail configure.
-	for _, bad := range []string{`{"timeout":"bad"}`, `{"extra":1}`} {
+	for _, bad := range []string{`{"timeout":"bad"}`, `{"extra":1}`, `{"read_only_storage":"true"}`} {
 		_, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{Config: json.RawMessage(bad)})
 		if err == nil {
 			t.Fatalf("plugin.configure accepted %s", bad)
 		}
 	}
+	// Opting in enables nothing in the shipped binary: it holds no verified firmware.
 	if _, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{
-		Config: json.RawMessage(`{"timeout":"2s","stale_after":"10s"}`),
+		Config: json.RawMessage(`{"timeout":"2s","stale_after":"10s","read_only_storage":true}`),
 	}); err != nil {
 		t.Fatalf("plugin.configure failed: %v", err)
 	}
@@ -228,6 +231,7 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	if session.Identity() != wantID {
 		t.Fatalf("identity = %+v, want %+v", session.Identity(), wantID)
 	}
+	// The whole declared baseline was connected, yet the unverified firmware is granted no file reads.
 	caps, _ := session.Capabilities()
 	if len(caps) != 1 || !caps.Has(bambu.VerbSendStateInfo) {
 		t.Fatalf("unexpected capabilities: %v", caps)
@@ -245,8 +249,10 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	if res, err := session.Do(t.Context(), connectorapi.Command{Verb: bambu.VerbSendStateInfo}); err != nil || !res.OK {
 		t.Fatalf("refresh failed: %+v %v", res, err)
 	}
-	if res, err := session.Do(t.Context(), connectorapi.Command{Verb: bambu.VerbPausePrint}); res.OK || !fault.HasCode(err, connectorapi.CapabilityNotSupported.Code()) {
-		t.Fatalf("pause_print was not denied: %+v %v", res, err)
+	for _, verb := range []connectorapi.Capability{bambu.VerbPausePrint, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo} {
+		if res, err := session.Do(t.Context(), connectorapi.Command{Verb: verb}); res.OK || !fault.HasCode(err, connectorapi.CapabilityNotSupported.Code()) {
+			t.Fatalf("%s was not denied: %+v %v", verb, res, err)
+		}
 	}
 	for _, call := range []struct {
 		method wirerpc.Method
@@ -254,6 +260,9 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}{
 		{driverwire.MethodStorages, driverwire.SessionParams{Session: 1}},
 		{driverwire.MethodList, driverwire.PathParams{Session: 1, Path: "sdcard"}},
+		{driverwire.MethodCreateFolder, driverwire.PathParams{Session: 1, Path: "sdcard/dir"}},
+		{driverwire.MethodDeleteFile, driverwire.PathParams{Session: 1, Path: "sdcard/a"}},
+		{driverwire.MethodDeleteFolder, driverwire.PathParams{Session: 1, Path: "sdcard/dir"}},
 		{driverwire.MethodSend, driverwire.SendParams{Session: 1, Upload: 1, Path: "sdcard/a", Size: 1}},
 	} {
 		_, err := conn.Call(t.Context(), call.method, call.params)
@@ -319,6 +328,12 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	killedSession, err := client2.Connect(t.Context(), conn2, conn2.Done(), x1c.endpoint, bambu.X1CBaseline())
 	if err != nil {
 		t.Fatalf("second wire connect failed: %v", err)
+	}
+	if caps, _ := killedSession.Capabilities(); len(caps) != 1 || !caps.Has(bambu.VerbSendStateInfo) {
+		t.Fatalf("storage is off by default, got capabilities %v", caps)
+	}
+	if _, ok := killedSession.(connectorapi.Filesystem); ok {
+		t.Fatal("session with storage off exposes Filesystem")
 	}
 	_ = waitState(t, killedSession.State(), "/state")
 	if err := cmd2.Process.Kill(); err != nil {

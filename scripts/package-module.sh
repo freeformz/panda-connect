@@ -6,7 +6,7 @@
 #     module.yaml
 #     panda-connect_linux_arm64
 #     checksums.txt
-#   panda-connect-0.1.0.tar.gz   (deterministic gzip tar of the same root entries)
+#   panda-connect-0.1.1.tar.gz   (deterministic gzip tar of the same root entries)
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
