@@ -39,6 +39,7 @@ type dispatchSession struct {
 
 type dispatchReview struct {
 	principal, device, revision string
+	stoppedJob                  string
 	epoch, generation           uint64
 	expires                     time.Time
 	invalidated                 <-chan struct{}
@@ -135,7 +136,7 @@ func (d *X1CMonitor) Review(ctx context.Context, t x1cdispatch.Target, path stri
 	err := d.withDispatch(ctx, t, func(ctx context.Context, a *dispatchSession) error {
 		a.review = nil
 		body, inv, generation, invalidated, err := a.read(ctx, name)
-		if err != nil {
+		if err != nil || !a.s.dispatch.matchesStopped(generation, t.StoppedDeviceJob) {
 			return errDispatchRefused
 		}
 		slice, err := x1cdispatch.Inspect(ctx, body)
@@ -156,6 +157,7 @@ func (d *X1CMonitor) Review(ctx context.Context, t x1cdispatch.Target, path stri
 		stored.Slice.Filaments = slices.Clone(slice.Filaments)
 		stored.Sources = slices.Clone(result.Sources)
 		a.review = &dispatchReview{principal: t.Principal, device: t.DeviceID, epoch: t.Epoch, revision: inv.Revision,
+			stoppedJob: t.StoppedHostJob,
 			generation: generation, invalidated: invalidated, expires: time.Now().Add(dispatchReviewLifetime), file: stored}
 		return nil
 	})
@@ -173,13 +175,13 @@ func (d *X1CMonitor) Start(ctx context.Context, t x1cdispatch.Target, request x1
 			return errDispatchRefused
 		}
 		a.review = nil
-		if !time.Now().Before(r.expires) || r.invalidated != a.storage.uploadInvalidated() {
+		if !time.Now().Before(r.expires) || r.stoppedJob != t.StoppedHostJob || r.invalidated != a.storage.uploadInvalidated() {
 			return errDispatchRefused
 		}
 		name := strings.TrimPrefix(r.file.Path, "/sdcard/")
 		body, inv, generation, invalidated, err := a.read(ctx, name)
 		if err != nil || generation != r.generation || inv.Revision != r.revision || invalidated != r.invalidated ||
-			int64(len(body)) != r.file.Size {
+			int64(len(body)) != r.file.Size || !a.s.dispatch.matchesStopped(generation, t.StoppedDeviceJob) {
 			return errDispatchRefused
 		}
 		digest := sha256.Sum256(body)

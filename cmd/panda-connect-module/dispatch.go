@@ -258,7 +258,15 @@ func dispatchTarget(ctx context.Context, devices deviceGetter, access accessChec
 	if preflight.Current != nil {
 		return x1cdispatch.Target{}, http.StatusConflict
 	}
-	target := x1cdispatch.Target{Principal: principal, DeviceID: id, Serial: device.Serial, Epoch: device.CapabilityEpoch}
+	stoppedJob, ok := dispatchStoppedJob(device, preflight)
+	if !ok {
+		return x1cdispatch.Target{}, http.StatusConflict
+	}
+	target := x1cdispatch.Target{Principal: principal, DeviceID: id, Serial: device.Serial, Epoch: device.CapabilityEpoch,
+		StoppedHostJob: stoppedJob}
+	if stoppedJob != "" && !decodeStateString(device.State["/job/id"], &target.StoppedDeviceJob) {
+		return x1cdispatch.Target{}, http.StatusConflict
+	}
 	target.ConfirmJob = func(confirm context.Context, jobID string) bool {
 		if preflight.Last != nil && preflight.Last.DeviceJobID == jobID {
 			return false
@@ -277,7 +285,11 @@ func dispatchTarget(ctx context.Context, devices deviceGetter, access accessChec
 			return false
 		}
 		checked, err := jobs.Jobs(check, deviceapi.JobsParams{Principal: principal, ID: id})
-		return err == nil && checked.Current == nil
+		if err != nil || checked.Current != nil {
+			return false
+		}
+		again, ok := dispatchStoppedJob(latest, checked)
+		return ok && again == stoppedJob
 	}
 	return target, http.StatusOK
 }
@@ -290,14 +302,18 @@ func dispatchDeviceSafe(device deviceapi.Device, id string) bool {
 		return false
 	}
 	var state string
-	if !decodeStateString(device.State["/state"], &state) || (state != "IDLE" && state != "FINISHED") {
+	if !decodeStateString(device.State["/state"], &state) || (state != "IDLE" && state != "FINISHED" && state != "STOPPED") {
 		return false
 	}
 	var enabled bool
 	if !decodeStateBool(device.State["/bambu/dispatch_enabled"], &enabled) || !enabled {
 		return false
 	}
-	if !dispatchJobSafe(device.State) || !dispatchEmptyState(device.State["/bambu/print_error"]) ||
+	jobSafe := dispatchJobSafe
+	if state == "STOPPED" {
+		jobSafe = dispatchStoppedSafe
+	}
+	if !jobSafe(device.State) || !dispatchEmptyState(device.State["/bambu/print_error"]) ||
 		!dispatchHMSClear(device.State["/bambu/hms"]) {
 		return false
 	}
@@ -336,6 +352,48 @@ func dispatchJobSafe(state map[string]json.RawMessage) bool {
 	return true
 }
 
+// dispatchStoppedSafe requires every part of a verified clean FAILED. Unlike the other states, a missing or null value
+// is not enough, and the failed job stays failed.
+func dispatchStoppedSafe(state map[string]json.RawMessage) bool {
+	var id string
+	return decodeStateString(state["/job/id"], &id) && bambu.X1CStrongJobID(id) &&
+		dispatchStateText(state["/bambu/gcode_state"], "FAILED") && dispatchStateText(state["/job/state"], "ERROR") &&
+		dispatchStateText(state["/job/outcome"], "failed") && dispatchRunningSafe(state["/job/running"]) &&
+		dispatchStateZero(state["/bambu/print_error"]) && dispatchStateZero(state["/temperature/bed_target"]) &&
+		dispatchStateZero(state["/tools/0/nozzle_target_temp"]) &&
+		string(bytes.TrimSpace(state["/bambu/hms"])) == "[]" && dispatchAbsent(state["/bambu/control_token"])
+}
+
+func dispatchAbsent(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) == 0 || string(raw) == "null"
+}
+
+func dispatchStateText(raw json.RawMessage, want string) bool {
+	var got string
+	return decodeStateString(raw, &got) && got == want
+}
+
+func dispatchStateZero(raw json.RawMessage) bool {
+	var value *float64
+	return json.Unmarshal(raw, &value) == nil && value != nil && *value == 0
+}
+
+// dispatchStoppedJob returns the host's row for the failed job a STOPPED device names, or false. A device in any other
+// state needs none, and yields an empty id.
+func dispatchStoppedJob(device deviceapi.Device, jobs deviceapi.Jobs) (string, bool) {
+	if !dispatchStateText(device.State["/state"], "STOPPED") {
+		return "", true
+	}
+	last := jobs.Last
+	if jobs.Current != nil || last == nil || last.ID == "" || !dispatchStateText(device.State["/job/id"], last.DeviceJobID) ||
+		(last.State != "ERROR" && last.State != "STOPPED") || last.Outcome != "failed" ||
+		last.Ended == nil || last.Ended.IsZero() {
+		return "", false
+	}
+	return last.ID, true
+}
+
 func dispatchRunningSafe(raw json.RawMessage) bool {
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return true
@@ -345,7 +403,16 @@ func dispatchRunningSafe(raw json.RawMessage) bool {
 }
 
 func sameDispatchDevice(want, got deviceapi.Device) bool {
-	return dispatchDeviceSafe(got, want.ID) && got.Serial == want.Serial && got.CapabilityEpoch == want.CapabilityEpoch
+	if !dispatchDeviceSafe(got, want.ID) || got.Serial != want.Serial || got.CapabilityEpoch != want.CapabilityEpoch {
+		return false
+	}
+	// STOPPED never carries over from or to another state or job.
+	if !dispatchStateText(want.State["/state"], "STOPPED") && !dispatchStateText(got.State["/state"], "STOPPED") {
+		return true
+	}
+	var id string
+	return decodeStateString(want.State["/job/id"], &id) && dispatchStateText(got.State["/job/id"], id) &&
+		dispatchStateText(want.State["/state"], "STOPPED") && dispatchStateText(got.State["/state"], "STOPPED")
 }
 
 func decodeStateString(raw json.RawMessage, value *string) bool {

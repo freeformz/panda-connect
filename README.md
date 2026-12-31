@@ -363,7 +363,8 @@ starting or queuing a print. Use the Panda Connect page: beta.4’s **Now** and
    then reconnect. To return to browsing only, disable `allow_uploads` and reconnect.
    A writable mount requires the same verified identity, certificate pin and exact
    firmware `01.12.01.00` as browsing, a literal private IPv4 address, an upload
-   grant, an `IDLE` or `FINISHED` printer and fresh MQTT `print.sdcard: true`.
+   grant, fresh MQTT `print.sdcard: true` and an `IDLE`, `FINISHED` or
+   [verified `STOPPED`](#after-a-stopped-print) printer.
    Do not infer access from `core.feature.file_upload`: stock beta.4 advertises
    the baseline even when uploads are disabled.
 2. Sign in with printer `operate` access and access to read and write a compatible
@@ -461,6 +462,20 @@ checks cannot make the final check and printer action atomic. Do not operate the
 printer from another client at the same time. If the outcome is uncertain, inspect
 the printer before taking further action. Closing the page cannot undo a command.
 Control behavior on physical hardware has not been verified.
+
+### After a stopped print
+
+The X1 Carbon can keep reporting `FAILED` for the previous print after you
+clear the fault on the touchscreen. The job stays failed in history. Starting
+with `0.7.6`, Panda reports the **printer** as `STOPPED` when a full report
+identifies that job, both heater targets are zero and the error fields and
+HMS list are clear. An active fault or an incomplete report cannot establish
+this state. The informational capability profile notice in Connect is unrelated.
+
+`STOPPED` allows a new upload or print review under the usual checks. It
+never resumes or retries the previous job. Check that the original problem is
+resolved and remove any material from the bed before starting a new print.
+Zero heater targets do not mean the nozzle or bed is cool.
 
 ### X1 Carbon print dispatch
 
@@ -598,7 +613,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.5`, license
+- **Module identity:** short name `panda-connect`, version `0.7.6`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -672,7 +687,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.5.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.6.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

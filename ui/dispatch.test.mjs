@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
+import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
 const printer = { id, name: 'Bench', connected: true, firmware: '01.12.01.00' };
@@ -161,4 +162,58 @@ test('never retries an ambiguous start or accepts an external source for multipl
   ] } };
   await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'external' }, { id: 2, source: 'B4' }], before), 'dispatchUnsafe');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 0);
+});
+
+test('a verified clean stop with a strong task ID allows one explicit review and start', async () => {
+  const api = setup({ deviceValue: stoppedDevice(), posts: [response(review), response({ job_id: 'task:2287' })] });
+  let started = false;
+  api.host.client.getDeviceJobs = async () => started
+    ? { current: { device_id: id, device_job_id: 'task:2287', state: 'PRINTING' }, last: stoppedJobs().last }
+    : stoppedJobs();
+  const before = await readDispatchSnapshot(api.host, printer);
+  assert.equal(before.eligible, true);
+  const checked = await reviewDispatch(api.host, printer, file, before);
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+  const call = api.host.client.transport.call;
+  api.host.client.transport.call = async (...args) => {
+    started = true;
+    return call(...args);
+  };
+  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before);
+  assert.equal(result.job_id, 'task:2287');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 2);
+});
+
+test('an unverified stop is ineligible and never posts', async () => {
+  for (const [name, mutate] of stoppedMutations) {
+    const deviceValue = stoppedDevice();
+    const jobs = stoppedJobs();
+    mutate(deviceValue, jobs);
+    const api = setup({ deviceValue, jobs });
+    const snapshot = await readDispatchSnapshot(api.host, printer);
+    assert.equal(snapshot.eligible, false, name);
+    await rejects(reviewDispatch(api.host, printer, file, snapshot), 'dispatchUnsafe');
+    assert.equal(api.calls.filter(call => call.method === 'post').length, 0, name);
+  }
+});
+
+test('a clean stop keeps every existing dispatch gate', async () => {
+  for (const change of [
+    { actions: ['observe'] }, { connected: false }, { firmware: '01.12.01.01' },
+    { issues: [{ reason: 'other', severity: 'info' }] },
+    { state: { ...stoppedDevice().state, '/bambu/dispatch_enabled': false } },
+  ]) {
+    const api = setup({ deviceValue: { ...stoppedDevice(), ...change }, jobs: stoppedJobs() });
+    assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, false, JSON.stringify(change));
+  }
+});
+
+test('a stop that stops being clean after review is never started', async () => {
+  const deviceValue = stoppedDevice();
+  const api = setup({ deviceValue, jobs: stoppedJobs(), posts: [response(review)] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const checked = await reviewDispatch(api.host, printer, file, before);
+  deviceValue.state = { ...deviceValue.state, '/temperature/bed_target': 60 };
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before), 'dispatchUnsafe');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
 });

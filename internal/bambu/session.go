@@ -81,6 +81,8 @@ type Session struct {
 	controlEnabledSent  bool
 	controlUpdates      chan struct{}
 	controlRefresh      chan struct{}
+	stopped             x1cStopped
+	stoppedRefresh      chan struct{}
 }
 
 var (
@@ -99,6 +101,7 @@ func newSession(timeout, stale time.Duration, serial string, caps connectorapi.S
 		controlLock: make(chan struct{}, 1), values: make(map[string]string),
 		transferLock: make(chan struct{}, 1), storageChanged: make(chan struct{}, 1),
 		controlUpdates: make(chan struct{}, 1), controlRefresh: make(chan struct{}, 1), life: life, cancelLife: cancel,
+		stoppedRefresh: make(chan struct{}, 1),
 	}
 }
 
@@ -254,6 +257,7 @@ func (s *Session) run() {
 					return
 				}
 				model, identified = answer.model, true
+				s.stopped.eligible = s.x1cSession && answer.identity.Firmware.String() == x1cStoppedFirmware
 				if model.rackInventory {
 					parse = (&telemetry.H3C{}).Parse
 				} else {
@@ -290,6 +294,16 @@ func (s *Session) run() {
 				s.observeControl(patches, received.at)
 			}
 			if s.x1cSession {
+				// Typed controls judge the parser's own projection, so a stop still settles on FAILED.
+				controls := s.updateX1CControls(frame, patches, full, received.at)
+				stopped := s.stopped.project(frame, patches, full)
+				patches = stopped.patches
+				if stopped.changed {
+					s.x1cMedia.invalidate()
+				}
+				if stopped.refresh {
+					s.requestStoppedRefresh()
+				}
 				if s.dispatch != nil {
 					s.dispatch.observe(frame, patches, full, received.at)
 				}
@@ -297,7 +311,7 @@ func (s *Session) run() {
 					enabled, _ := json.Marshal(s.dispatch != nil)
 					patches = append(patches, connectorapi.StatePatch{Path: "/bambu/dispatch_enabled", Value: enabled})
 				}
-				patches = append(patches, s.updateX1CControls(frame, patches, full, received.at)...)
+				patches = append(patches, controls...)
 			}
 			if s.x1cMedia != nil {
 				var state []byte

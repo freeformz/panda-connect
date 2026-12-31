@@ -316,6 +316,9 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		if s.caps.Has(VerbPausePrint) {
 			go s.watchControlEvidence()
 		}
+		if s.identity.Firmware.String() == x1cStoppedFirmware {
+			go s.watchStoppedEvidence()
+		}
 		stopRetirement := context.AfterFunc(x1c.cameraScope, s.retireControls)
 		context.AfterFunc(s.life, func() { stopRetirement() })
 		x1c.registerCamera(s, address, endpoint.Options)

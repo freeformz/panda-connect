@@ -73,6 +73,13 @@ func (t *x1cTransfers) Send(caller context.Context, up connectorapi.Upload) erro
 	// Capture one invalidation generation before checking readiness. A later
 	// media generation must interrupt every boundary of this transaction.
 	invalidated := t.storage.uploadInvalidated()
+	// STOPPED rests on one full report and the deltas since. Require a new one before writing over a failed job. The
+	// generation is already held, so a revocation or another job during the refresh refuses the upload.
+	if t.storage.media.stopped() {
+		if t.storage.refreshUpload == nil || t.storage.refreshUpload(ctx) != nil {
+			return connectorapi.ErrTransferRefused
+		}
+	}
 	if err := x1cUploadReady(ctx, t.storage, invalidated); err != nil {
 		return err
 	}

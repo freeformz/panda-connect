@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.7.5
+version: 0.7.6
 license: AGPL-3.0-only
 contract_major: 1
 needs:
@@ -130,6 +130,12 @@ driver:
             - core.command.send_state_info
             - core.command.send_info
             - core.command.send_file_info
+        - state: STOPPED
+          display_name: STOPPED
+          accepts:
+            - core.command.send_state_info
+            - core.command.send_info
+            - core.command.send_file_info
         - state: ERROR
           display_name: ERROR
           accepts:
@@ -152,6 +158,8 @@ driver:
         - from: IDLE
           to: FINISHED
         - from: IDLE
+          to: STOPPED
+        - from: IDLE
           to: ERROR
         - from: IDLE
           to: UNKNOWN
@@ -164,6 +172,8 @@ driver:
         - from: BUSY
           to: FINISHED
         - from: BUSY
+          to: STOPPED
+        - from: BUSY
           to: ERROR
         - from: BUSY
           to: UNKNOWN
@@ -176,6 +186,8 @@ driver:
         - from: PRINTING
           to: FINISHED
         - from: PRINTING
+          to: STOPPED
+        - from: PRINTING
           to: ERROR
         - from: PRINTING
           to: UNKNOWN
@@ -188,6 +200,8 @@ driver:
         - from: PAUSED
           to: FINISHED
         - from: PAUSED
+          to: STOPPED
+        - from: PAUSED
           to: ERROR
         - from: PAUSED
           to: UNKNOWN
@@ -200,9 +214,25 @@ driver:
         - from: FINISHED
           to: PAUSED
         - from: FINISHED
+          to: STOPPED
+        - from: FINISHED
           to: ERROR
         - from: FINISHED
           to: UNKNOWN
+        - from: STOPPED
+          to: IDLE
+        - from: STOPPED
+          to: BUSY
+        - from: STOPPED
+          to: PRINTING
+        - from: STOPPED
+          to: PAUSED
+        - from: STOPPED
+          to: FINISHED
+        - from: STOPPED
+          to: ERROR
+        - from: STOPPED
+          to: UNKNOWN
         - from: ERROR
           to: IDLE
         - from: ERROR
@@ -213,6 +243,8 @@ driver:
           to: PAUSED
         - from: ERROR
           to: FINISHED
+        - from: ERROR
+          to: STOPPED
         - from: ERROR
           to: UNKNOWN
         - from: UNKNOWN
@@ -225,6 +257,8 @@ driver:
           to: PAUSED
         - from: UNKNOWN
           to: FINISHED
+        - from: UNKNOWN
+          to: STOPPED
         - from: UNKNOWN
           to: ERROR
   # Stock beta.4 may advertise the entire ceiling even when an option is off. Sessions independently enforce

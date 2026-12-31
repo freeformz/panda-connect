@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/accessapi"
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
@@ -41,9 +42,11 @@ func (a dispatchTestAccess) Check(context.Context, accessapi.CheckParams) (acces
 
 type dispatchTestDispatcher struct {
 	confirmed bool
+	target    x1cdispatch.Target
 }
 
-func (d *dispatchTestDispatcher) Review(context.Context, x1cdispatch.Target, string) (x1cdispatch.Review, error) {
+func (d *dispatchTestDispatcher) Review(_ context.Context, target x1cdispatch.Target, _ string) (x1cdispatch.Review, error) {
+	d.target = target
 	return x1cdispatch.Review{Token: "0123456789abcdef0123456789abcdef"}, nil
 }
 
@@ -150,5 +153,139 @@ func TestDispatchHostProjection(t *testing.T) {
 		if validJSONObject([]byte(raw)) {
 			t.Fatal("accepted conflicting aliases")
 		}
+	}
+}
+
+func stoppedTestDevice() deviceapi.Device {
+	device := dispatchTestDevice()
+	for path, value := range map[string]string{
+		"/state": `"STOPPED"`, "/job/id": `"task:4004"`, "/job/state": `"ERROR"`, "/job/outcome": `"failed"`,
+		"/bambu/gcode_state": `"FAILED"`, "/bambu/print_error": `0`, "/bambu/hms": `[]`,
+		"/temperature/bed_target": `0`, "/tools/0/nozzle_target_temp": `0`,
+	} {
+		device.State[path] = json.RawMessage(value)
+	}
+	return device
+}
+
+func stoppedTestJobs() deviceapi.Jobs {
+	ended := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return deviceapi.Jobs{Last: &deviceapi.Job{
+		ID: "host-job-1", DeviceJobID: "task:4004", State: "ERROR", Outcome: "failed", Ended: &ended,
+	}}
+}
+
+func TestDispatchStoppedDeviceNeedsEveryPart(t *testing.T) {
+	if device := stoppedTestDevice(); !dispatchDeviceSafe(device, device.ID) {
+		t.Fatal("clean STOPPED refused")
+	}
+	for _, path := range []string{"/job/id", "/job/state", "/job/outcome", "/bambu/gcode_state", "/bambu/print_error",
+		"/bambu/hms", "/temperature/bed_target", "/tools/0/nozzle_target_temp"} {
+		for _, value := range []string{"", "null"} {
+			device := stoppedTestDevice()
+			if value == "" {
+				delete(device.State, path)
+			} else {
+				device.State[path] = json.RawMessage(value)
+			}
+			if dispatchDeviceSafe(device, device.ID) {
+				t.Errorf("accepted %s=%q", path, value)
+			}
+		}
+	}
+	for path, values := range map[string][]string{
+		"/job/id":                     {`"task:0"`, `"4004"`, `""`},
+		"/job/state":                  {`"STOPPED"`, `"FINISHED"`},
+		"/job/outcome":                {`"finished"`, `"cancelled"`},
+		"/job/running":                {`true`},
+		"/bambu/gcode_state":          {`"FINISH"`, `"RUNNING"`},
+		"/bambu/print_error":          {`"0"`, `50348044`},
+		"/bambu/hms":                  {`[{}]`},
+		"/temperature/bed_target":     {`55`, `"0"`},
+		"/tools/0/nozzle_target_temp": {`220`, `"0"`},
+		"/state":                      {`"ERROR"`},
+		"/bambu/control_token":        {`"0123456789abcdef0123456789abcdef"`, `""`, `0`},
+	} {
+		for _, value := range values {
+			device := stoppedTestDevice()
+			device.State[path] = json.RawMessage(value)
+			if dispatchDeviceSafe(device, device.ID) {
+				t.Errorf("accepted %s=%s", path, value)
+			}
+		}
+	}
+	nullToken := stoppedTestDevice()
+	nullToken.State["/bambu/control_token"] = json.RawMessage(`null`)
+	if !dispatchDeviceSafe(nullToken, nullToken.ID) {
+		t.Error("refused a null control token")
+	}
+	device := stoppedTestDevice()
+	device.Dialog = &deviceapi.Dialog{}
+	if dispatchDeviceSafe(device, device.ID) {
+		t.Error("accepted a dialog")
+	}
+}
+
+func TestDispatchStoppedRequiresMatchingHostJob(t *testing.T) {
+	dispatcher := &dispatchTestDispatcher{}
+	review := func(jobs ...deviceapi.Jobs) int {
+		devices := &dispatchTestDevices{device: stoppedTestDevice(), jobs: jobs}
+		handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher {
+			return dispatcher
+		})
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost,
+			"/dispatch/123e4567-e89b-42d3-a456-426614174000/review", `{"path":"/sdcard/a.gcode.3mf"}`))
+		return recorder.Code
+	}
+	if code := review(stoppedTestJobs(), stoppedTestJobs()); code != http.StatusOK {
+		t.Fatalf("matching job: %d", code)
+	}
+	if got := dispatcher.target; got.StoppedHostJob != "host-job-1" || got.StoppedDeviceJob != "task:4004" {
+		t.Fatalf("target = %q %q", got.StoppedHostJob, got.StoppedDeviceJob)
+	}
+	stoppedRow := stoppedTestJobs()
+	stoppedRow.Last.State = "STOPPED"
+	if code := review(stoppedRow, stoppedRow); code != http.StatusOK {
+		t.Fatalf("STOPPED row: %d", code)
+	}
+	for name, change := range map[string]func(*deviceapi.Jobs){
+		"no last":       func(j *deviceapi.Jobs) { j.Last = nil },
+		"current":       func(j *deviceapi.Jobs) { j.Current = &deviceapi.Job{ID: "x"} },
+		"no id":         func(j *deviceapi.Jobs) { j.Last.ID = "" },
+		"other job":     func(j *deviceapi.Jobs) { j.Last.DeviceJobID = "task:4005" },
+		"subtask alias": func(j *deviceapi.Jobs) { j.Last.DeviceJobID = "subtask:4004" },
+		"finished":      func(j *deviceapi.Jobs) { j.Last.State = "FINISHED" },
+		"not failed":    func(j *deviceapi.Jobs) { j.Last.Outcome = "cancelled" },
+		"no outcome":    func(j *deviceapi.Jobs) { j.Last.Outcome = "" },
+		"not ended":     func(j *deviceapi.Jobs) { j.Last.Ended = nil },
+		"zero ended":    func(j *deviceapi.Jobs) { j.Last.Ended = &time.Time{} },
+	} {
+		jobs := stoppedTestJobs()
+		change(&jobs)
+		if code := review(jobs, jobs); code != http.StatusConflict {
+			t.Errorf("%s: %d", name, code)
+		}
+		// The same change between preflight and the first recheck refuses too.
+		if code := review(stoppedTestJobs(), jobs); code != http.StatusConflict {
+			t.Errorf("recheck %s: %d", name, code)
+		}
+	}
+	replaced := stoppedTestJobs()
+	replaced.Last.ID = "host-job-2"
+	if code := review(stoppedTestJobs(), replaced); code != http.StatusConflict {
+		t.Errorf("replaced host row: %d", code)
+	}
+}
+
+func TestDispatchStoppedNeverCarriesAcrossStates(t *testing.T) {
+	stopped, idle := stoppedTestDevice(), dispatchTestDevice()
+	other := stoppedTestDevice()
+	other.State["/job/id"] = json.RawMessage(`"task:5005"`)
+	if !sameDispatchDevice(stopped, stoppedTestDevice()) || !sameDispatchDevice(idle, dispatchTestDevice()) {
+		t.Fatal("unchanged device refused")
+	}
+	if sameDispatchDevice(stopped, other) || sameDispatchDevice(stopped, idle) || sameDispatchDevice(idle, stopped) {
+		t.Fatal("STOPPED carried across states or jobs")
 	}
 }

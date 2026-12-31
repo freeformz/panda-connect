@@ -69,11 +69,28 @@ func (m *x1cMedia) observeReport(frame []byte, full bool, expires time.Time, sta
 	}
 	var next string
 	if json.Unmarshal(state, &next) == nil {
-		m.state = next
-		if next != "IDLE" && next != "FINISHED" {
+		// Entering or leaving STOPPED means a job ended or its evidence was revoked, so no earlier approval carries over.
+		if !x1cUploadState(next) || (next != m.state && (next == x1cStoppedState || m.state == x1cStoppedState)) {
 			m.signalUnsafeLocked()
 		}
+		m.state = next
 	}
+}
+
+// x1cUploadState is the set of device states in which the card may be written. STOPPED is published only for a
+// positively verified clean FAILED.
+func x1cUploadState(state string) bool {
+	return state == "IDLE" || state == "FINISHED" || state == x1cStoppedState
+}
+
+// stopped reports whether uploads currently rest on the STOPPED projection.
+func (m *x1cMedia) stopped() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state == x1cStoppedState
 }
 
 func x1cMediaCard(frame []byte) (json.RawMessage, bool, bool) {
@@ -140,7 +157,7 @@ func (m *x1cMedia) refreshNeeded() bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return (m.state == "IDLE" || m.state == "FINISHED") && m.absentUntil.IsZero() &&
+	return x1cUploadState(m.state) && m.absentUntil.IsZero() &&
 		!m.presentUntil.IsZero() && !m.presentUntil.After(time.Now())
 }
 
@@ -151,7 +168,7 @@ func (m *x1cMedia) uploadReady() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
-	return (m.state == "IDLE" || m.state == "FINISHED") && m.absentUntil.IsZero() && m.presentUntil.After(now)
+	return x1cUploadState(m.state) && m.absentUntil.IsZero() && m.presentUntil.After(now)
 }
 
 func (m *x1cMedia) snapshot() (removed <-chan struct{}, absentUntil, presentUntil time.Time) {

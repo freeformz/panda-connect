@@ -195,7 +195,7 @@
       <div>
         <h2>{t('dispatchTitle')}</h2>
         {#if !review && !status.startsWith('dispatch')}
-          <p>{t('dispatchGuidance')}</p>
+          <p>{t(snapshot?.state['/state'] === 'STOPPED' ? 'dispatchStoppedGuidance' : 'dispatchGuidance')}</p>
         {/if}
       </div>
       {#if !review && eligible}

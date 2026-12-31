@@ -34,7 +34,7 @@ type x1cDispatchEngine struct {
 type x1cDispatchPending struct {
 	started                                time.Time
 	sequence, expectedSubtask, previousJob string
-	ack                                    bool
+	ack, previousStopped                   bool
 	jobID                                  string
 	done                                   chan struct{}
 	closed, failed                         bool
@@ -54,6 +54,18 @@ func (e *x1cDispatchEngine) snapshot() (x1cdispatch.Inventory, uint64, error) {
 	inv := e.inventory
 	inv.Sources = slices.Clone(inv.Sources)
 	return inv, e.generation, nil
+}
+
+// matchesStopped requires the host and this evidence generation to agree on whether the printer is STOPPED, and on
+// which job. A host that lags behind the printer must not approve a start over another job.
+func (e *x1cDispatchEngine) matchesStopped(generation uint64, hostJob string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	job := ""
+	if e.evidence["/state"] == x1cStoppedState {
+		job = e.evidence[connectorapi.JobIDPath]
+	}
+	return e.fresh() && e.generation == generation && job == hostJob
 }
 
 type dispatchReportFields map[string]json.RawMessage
@@ -112,7 +124,10 @@ func (e *x1cDispatchEngine) observe(frame []byte, patches []connectorapi.StatePa
 		job, outcome := evidence[connectorapi.JobStatePath], evidence[connectorapi.JobOutcomePath]
 		idle := state == "IDLE" && gcode == "IDLE" && job == "" && evidence[connectorapi.JobIDPath] == ""
 		finished := state == "FINISHED" && gcode == "FINISH" && job == "FINISHED" && outcome == "finished"
-		safe = safe && err == nil && evidence["sdcard"] == "true" && (idle || finished)
+		// Only x1cStopped publishes STOPPED, and only for a clean FAILED full report. Its job stays failed.
+		stopped := state == x1cStoppedState && gcode == "FAILED" && job == "ERROR" && outcome == "failed" &&
+			X1CStrongJobID(evidence[connectorapi.JobIDPath])
+		safe = safe && err == nil && evidence["sdcard"] == "true" && (idle || finished || stopped)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -179,6 +194,14 @@ func (p *x1cDispatchPending) report(f dispatchReportFields, evidence map[string]
 		}
 		p.jobID = job
 		p.settle(false)
+	case "FAILED":
+		// Firmware may still describe the stopped job before it prepares the new one. That is not progress: wait. A full
+		// report must still name the previous job, and nothing may fail under another id or the new name.
+		if p.previousStopped && p.jobID == "" && name != p.expectedSubtask &&
+			(job == p.previousJob || (!full && job == "")) {
+			return
+		}
+		p.settle(true)
 	default:
 		p.settle(true)
 	}
@@ -221,6 +244,7 @@ func (e *x1cDispatchEngine) publish(ctx context.Context, s *Session, generation 
 		return x1cdispatch.Result{}, errX1CDispatchUnsafe
 	}
 	p.started, p.previousJob = time.Now(), e.evidence[connectorapi.JobIDPath]
+	p.previousStopped = e.evidence["/state"] == x1cStoppedState
 	e.pending = p
 	token := s.client.Publish("device/"+s.serial+"/request", 0, false, frame)
 	e.mu.Unlock()

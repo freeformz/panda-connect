@@ -18,7 +18,7 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.7.5")
+	X1CModuleVersion = extension.Version("0.7.6")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
@@ -81,7 +81,7 @@ func X1CBaseline() connectorapi.Set {
 
 // X1CDialect returns the X1C-only read-only dialect matching module.yaml.
 func X1CDialect() connectorapi.Dialect {
-	names := []string{"IDLE", "BUSY", "PRINTING", "PAUSED", "FINISHED", "ERROR", "UNKNOWN"}
+	names := []string{"IDLE", "BUSY", "PRINTING", "PAUSED", "FINISHED", x1cStoppedState, "ERROR", "UNKNOWN"}
 	set := connectorapi.StateSet{}
 	for _, name := range names {
 		accepts := []connectorapi.Capability{VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo}

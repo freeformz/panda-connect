@@ -153,8 +153,7 @@ func (d *X1CMonitor) storageFor(
 	storage.media = s.x1cMedia
 	storage.scope = d.cameraScope
 	storage.refreshUpload = func(ctx context.Context) error {
-		_, err := s.refresh(ctx)
-		return err
+		return x1cRefreshed(s.refresh(ctx))
 	}
 	storage.uploadOptIn = d.uploadEligible(s.identity.Firmware, address, options, profile)
 	if storage.uploadOptIn {
@@ -164,6 +163,14 @@ func (d *X1CMonitor) storageFor(
 		context.AfterFunc(s.life, func() { stopRetirement() })
 	}
 	return storage, grant
+}
+
+// x1cRefreshed requires both an error-free and an OK status refresh.
+func x1cRefreshed(result connectorapi.Result, err error) error {
+	if err == nil && !result.OK {
+		return x1cRefused("printer status refresh was not confirmed")
+	}
+	return err
 }
 
 func openX1CFTPS(ctx context.Context, address, pin, accessCode string) (x1cReader, error) {

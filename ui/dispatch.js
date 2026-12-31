@@ -1,6 +1,6 @@
 // Opt-in X1 Carbon print dispatch through Panda's private, same-origin endpoint. This module never uses a core
 // command and never retries a POST: after a successful POST, an absent or contradictory job receipt is uncertain.
-import { controlAlert } from './controls.js';
+import { cleanStopped, controlAlert } from './controls.js';
 const header = { 'Content-Type': 'application/json', Accept: 'application/json' };
 const reviewOperation = {
   id: 'pandaDispatchReview', method: 'post', path: '/api/v1/modules/{namespace}/dispatch/{device}/review', response: 'raw',
@@ -20,7 +20,7 @@ const reviewPath = /^\/sdcard\/(?!\.)[^/\\%:;?*"<>|\[\]{}\p{Cc}\p{Cs}]+\.gcode\.
 const maxJSON = 128 << 10;
 const deadlineMS = 15_000;
 const postDeadlineMS = 95_000;
-const states = new Set(['IDLE', 'FINISHED']);
+const states = new Set(['IDLE', 'FINISHED', 'STOPPED']);
 const usedSources = new Set(['A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'B4', 'external']);
 
 export class DispatchError extends Error {
@@ -83,6 +83,7 @@ function cleanJob(device, jobs, state) {
   const current = jobs?.current;
   const jobID = state?.['/job/id'];
   if (device?.job?.running === true || current && current.device_id !== device.id) return false;
+  if (state?.['/state'] === 'STOPPED') return cleanStopped(device, jobs);
   if (current === undefined || current === null) {
     if (state?.['/state'] === 'IDLE') return jobID === undefined || jobID === null || jobID === '' || jobID === '0';
     return state?.['/state'] === 'FINISHED' && state?.['/job/state'] === 'FINISHED'

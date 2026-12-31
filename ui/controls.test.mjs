@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import test from 'node:test';
-import { readControls, sendControl, VERBS } from './controls.js';
+import { cleanStopped, readControls, sendControl, VERBS } from './controls.js';
+import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
 const printer = { id, name: 'Bench', connected: true, firmware: '0' };
@@ -202,4 +203,66 @@ test('checks the signal before posting and never posts after cancellation', asyn
   cancelled.abort();
   await assert.rejects(sendControl(api.host, snapshot, 'pause', cancelled.signal), { name: 'AbortError' });
   assert.equal(api.calls.some(([method]) => method === 'sendDeviceCommand'), false);
+});
+
+function stoppedSetup(device = stoppedDevice(), jobs = stoppedJobs()) {
+  const api = setup({ client: { getDevice: async () => device, getDeviceJobs: async () => jobs } });
+  api.host.self = `driver:${device.driver}`;
+  return api;
+}
+
+test('accepts a clean stop only with strong job identities and a matching previous record', () => {
+  for (const jobId of ['task:2286', 'subtask:2286', 'start:1700000000']) {
+    assert.equal(cleanStopped(stoppedDevice(jobId), stoppedJobs(jobId)), true, jobId);
+  }
+  for (const state of ['ERROR', 'STOPPED']) {
+    const device = stoppedDevice();
+    const jobs = stoppedJobs();
+    device.job.state = state;
+    jobs.last.state = state;
+    assert.equal(cleanStopped(device, jobs), true, `agreeing ${state}`);
+    for (const job of [null, undefined]) {
+      assert.equal(cleanStopped({ ...device, job }, jobs), true, `no summary, last ${state}`);
+    }
+  }
+  assert.equal(cleanStopped(stoppedDevice(), { ...stoppedJobs(), current: null }), true);
+  for (const jobId of ['task:', 'task:0', 'task: ', 'task: 0', 'task:123 ', 'task:null', 'subtask:0', 'start:',
+    '2286', 'other:2286', '0', '',
+    null, 2286, `task:${'1'.repeat(128)}`]) {
+    assert.equal(cleanStopped(stoppedDevice(jobId), stoppedJobs(jobId)), false, String(jobId));
+  }
+});
+
+test('rejects every clean stop with missing or contradictory evidence', async () => {
+  for (const [name, mutate] of stoppedMutations) {
+    const device = stoppedDevice();
+    const jobs = stoppedJobs();
+    mutate(device, jobs);
+    assert.equal(cleanStopped(device, jobs), false, name);
+    const api = stoppedSetup(device, jobs);
+    const snapshot = await readControls(api.host, printer, api.signal);
+    assert.notEqual(snapshot.phase, 'stopped', name);
+    assert.equal(snapshot.available, undefined, name);
+  }
+  for (const jobs of [null, undefined, []]) assert.equal(cleanStopped(stoppedDevice(), jobs), false);
+});
+
+test('a verified clean stop offers guidance but no print actions, and no command', async () => {
+  const api = stoppedSetup();
+  const snapshot = await readControls(api.host, printer, api.signal);
+  assert.equal(snapshot.phase, 'stopped');
+  assert.equal(snapshot.available, undefined);
+  await rejects(sendControl(api.host, snapshot, 'stop', api.signal), 'controlsUnavailable');
+  assert.equal(api.calls.some(([method]) => method === 'sendDeviceCommand'), false);
+});
+
+test('a stopped printer keeps the disabled, alert and cancellation gates', async () => {
+  const disabled = stoppedDevice();
+  disabled.state['/bambu/controls_enabled'] = false;
+  let api = stoppedSetup(disabled);
+  assert.equal((await readControls(api.host, printer, api.signal)).phase, 'disabled');
+  const canceled = stoppedDevice();
+  Object.assign(canceled.state, { '/state': 'ERROR', '/bambu/print_error': 0x0300400c });
+  api = stoppedSetup(canceled);
+  assert.equal((await readControls(api.host, printer, api.signal)).alert, 'controlsJobCanceled');
 });

@@ -310,6 +310,7 @@
       controlRequest = undefined;
       controlsSnapshot = snapshot;
       controlsStatus = snapshot.alert ?? (snapshot.phase === 'idle' ? 'controlsIdle'
+        : snapshot.phase === 'stopped' ? 'controlsStopped'
         : snapshot.phase === 'ready' ? ''
         : ['unsafe', 'noRights', 'notReady'].includes(snapshot.phase) ? 'controlsNotReady'
         : snapshot.phase === 'disabled' ? 'controlsDisabled' : 'controlsUnavailable');

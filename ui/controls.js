@@ -88,6 +88,43 @@ export function controlAlert(state) {
   return printError === 0 ? null : 'controlsAlert';
 }
 
+const strongJobId = /^(?:task|subtask|start):(.*)$/s;
+const stoppedStates = new Set(['ERROR', 'STOPPED']);
+
+function strongStoppedJobId(value) {
+  if (!validJobId(value)) return false;
+  const vendorId = strongJobId.exec(value)?.[1];
+  return !!vendorId && vendorId.trim() === vendorId && vendorId !== '0' && vendorId !== 'null';
+}
+
+function nonEmptyText(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * True only for a positively verified clean stop: the device still names its failed job, but reports no alert, dialog,
+ * control token or heat target, the host has no current job, and its previous job is that ended, failed print. Missing
+ * or null evidence is never accepted. This does not mean that the printer is idle or that its build plate is clear.
+ */
+export function cleanStopped(device, jobs) {
+  const state = device?.state;
+  const jobId = state?.['/job/id'];
+  if (state?.['/state'] !== 'STOPPED' || state['/job/state'] !== 'ERROR' || state['/job/outcome'] !== 'failed'
+      || !strongStoppedJobId(jobId) || (state['/job/running'] ?? false) !== false || device.dialog != null
+      || state['/bambu/control_token'] != null
+      || state['/bambu/gcode_state'] !== 'FAILED' || state['/bambu/print_error'] !== 0
+      || !Array.isArray(state['/bambu/hms']) || state['/bambu/hms'].length !== 0
+      || state['/temperature/bed_target'] !== 0 || state['/tools/0/nozzle_target_temp'] !== 0
+      || !jobs || typeof jobs !== 'object' || Array.isArray(jobs) || jobs.current != null) return false;
+  const last = jobs.last;
+  if (!last || !nonEmptyText(last.id) || !nonEmptyText(device.id) || last.device_id !== device.id
+      || last.device_job_id !== jobId || !stoppedStates.has(last.state) || last.outcome !== 'failed'
+      || !nonEmptyText(last.ended)) return false;
+  const summary = device.job;
+  return summary == null || summary.running === false && summary.id === last.id
+    && summary.device_job_id === jobId && summary.state === last.state;
+}
+
 function jobMatches(current, device, jobId, state) {
   if (!current || current.device_id !== device.id || typeof current.id !== 'string' || !current.id
       || current.device_job_id !== jobId || current.state !== state['/state']
@@ -113,6 +150,12 @@ export async function readControls(host, printer, signal) {
     if (alert) return { device, state, current: null, phase: 'alert', alert };
     if (state['/bambu/controls_enabled'] !== true) {
       return { device, state, current: null, phase: 'disabled' };
+    }
+    if (machineState === 'STOPPED') {
+      const jobs = await call(op.stop,
+        () => host.client.getDeviceJobs({ path: { device_id: printer.id }, header }, op.stop));
+      op.stop.throwIfAborted();
+      return { device, state, current: null, phase: cleanStopped(device, jobs) ? 'stopped' : 'unsafe' };
     }
     if (!['PRINTING', 'PAUSED'].includes(machineState) || !['RUNNING', 'PAUSE'].includes(gcodeState)) {
       return { device, state, current: null, phase: ['IDLE', 'FINISHED'].includes(machineState) ? 'idle' : 'unsafe' };
