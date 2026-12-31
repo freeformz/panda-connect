@@ -394,7 +394,21 @@ Inspect the SD card outside this browser if the result is uncertain: it hides
 `.part` files, and an existing Panda staging file blocks further uploads.
 There is no automatic retry or deletion on the printer. FTPS check and rename
 are separate operations, not an exclusive create; a competing writer can race
-them. Hardware upload and rename behavior have not been verified.
+them.
+
+**Live verification (`0.5.0`, firmware `01.12.01.00`).** On stock beta.4, the
+Panda page in Safari uploaded one small, uniquely named `.gcode.3mf` with an
+empty model and comments only in the G-code. The driver verified the staged
+bytes, renamed the file and verified the published bytes. The page reported
+completion and showed the new file in a fresh listing. No print was queued or
+started. This checks the single-writer success path, not hardware cancellation,
+collision handling, large transfers or whether an archive will print.
+
+The raw FTPS `LIST` time for that new file was more than four days behind
+when interpreted as UTC. It matched the Connect metadata, not the deliberately
+older source date. Treat it as a printer-reported value, not an upload time.
+A separate, authorized cleanup verified the bytes again and removed only the
+test file. The original set of visible slices was unchanged.
 
 **Offline verification.** With a simulated X1C on network-isolated stock beta.4,
 the packaged driver transferred a synthetic slice byte for byte, rejected a
