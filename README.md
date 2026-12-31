@@ -464,7 +464,7 @@ Control behavior on physical hardware has not been verified.
 
 ### X1 Carbon print dispatch
 
-**Experimental, off by default and unverified on physical hardware.** Only enable on
+**Experimental and off by default.** Only enable on
 an access-controlled Connect Local server with sign-in **required**. In open mode
 beta.4 assigns requests a configured user principal; a module cannot distinguish
 that principal from the same signed-in user. Require trusted operators and supervise
@@ -492,6 +492,13 @@ filament IDs starting at 1. Export a separate single-plate project if necessary.
 An explicitly blank model ID (observed in an offline OrcaSlicer 2.5.5 CLI export)
 requires the exact stock X1 Carbon 0.4 nozzle project profile and matching
 filament metadata. A missing or conflicting ID is refused.
+
+The mapping preserves up to eight configured filament positions, including unused
+trailing presets. Only used filaments need a selection. The single external spool
+is encoded as `255/0`; `255/255` marks an unused position. Both have `-1` in
+the legacy array. See the [Bambu Studio mapping builder](https://github.com/bambulab/BambuStudio/blob/613ba466542f049150998e17ebfb76cb03311863/src/slic3r/GUI/SelectMachine.cpp#L1647-L1778)
+and [external slot selection](https://github.com/bambulab/BambuStudio/blob/613ba466542f049150998e17ebfb76cb03311863/src/slic3r/GUI/SelectMachine.cpp#L1862-L1881).
+
 Sparse IDs, mixed feeds, reused slots, multi-plate projects and ambiguous source
 metadata are refused. Checks do not prove G-code is safe or that the printer
 will honor the settings. Do not swap the card or operate another client while
@@ -505,7 +512,9 @@ device, connection and printer evidence. Start rereads and hashes the file,
 checks fresh status and the chosen sources, and durably reserves one attempt
 before sending one `project_file`. Success requires a matching positive response,
 a fresh running job with the unique subtask name and new job ID, and the matching
-current job in Connect. This is a module operation, not a core command record.
+current job in Connect. This confirms job acceptance, not filament feeding or a
+successful first layer. Stay at the printer through startup. This is a module
+operation, not a core command record.
 
 **Uncertain result? Do not retry.** Inspect the machine and Connect history.
 Closing the page cannot undo the start. Missing confirmation leaves a persistent
@@ -517,8 +526,10 @@ journal also refuses new attempts after 4,096 confirmations per printer.
 The [X1C SD URL](https://github.com/greghesp/ha-bambulab/blob/ee13245f6f2a017e409fa9572bfbe254b20027ad/tests/pybambu/test_print_project_file.py)
 and [mapping conventions](https://github.com/ClusterM/open-bamboo-networking/blob/c32b01039541909ecfa9707e8cb582f1b980a107/research/08.08-print-abi.md)
 are based on public implementations and protocol notes, not vendor guarantees.
-In particular, acknowledgement, external feed and job naming behavior still
-need supervised testing on this firmware.
+A supervised `0.7.4` attempt reached a matching running job but paused at layer
+zero with `07FF-8012`. The operator canceled at the printer. This does not
+establish which mapping field caused the fault. External feed and the first
+layer still need supervised verification on this firmware.
 
 ### X1 Carbon live camera
 

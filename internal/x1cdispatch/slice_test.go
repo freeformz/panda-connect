@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -81,6 +82,55 @@ func TestInspectValidatesAndNormalizesOnePlate(t *testing.T) {
 	}
 	if len(result.Filaments) != 1 || result.Filaments[0] != (Filament{ID: 1, Material: "PLA", Color: "#ABC012"}) {
 		t.Fatalf("unexpected filaments: %#v", result.Filaments)
+	}
+}
+
+func TestInspectCarriesConfiguredFilamentCountWithoutReviewExposure(t *testing.T) {
+	archive := makeArchive(t, sliceArchiveOptions{
+		gcode:   "G1 X1\n",
+		model:   modelXML(),
+		slice:   sliceXML(),
+		project: `{"filament_type":["PLA","ABS","PETG"],"filament_colour":["#000000","#FFFFFF","#FF0000"],"filament_settings_id":["PLA","ABS","PETG"]}`,
+	})
+	slice, err := Inspect(context.Background(), archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slice.FilamentCount != 3 || len(slice.Filaments) != 1 || slice.Filaments[0].ID != 1 {
+		t.Fatalf("slice = %+v", slice)
+	}
+	mapping, err := Map(slice, Inventory{Revision: "revision", Nozzle: "0.4", Sources: []Source{{Label: "external", Material: "PLA"}}},
+		[]Selection{{ID: 1, Source: "external"}})
+	if err != nil || mapping.FilamentCount != 3 || mapping.UseAMS || mapping.Slots != nil {
+		t.Fatalf("mapping = %+v, err=%v", mapping, err)
+	}
+	data, err := json.Marshal(slice)
+	if err != nil || strings.Contains(string(data), "FilamentCount") {
+		t.Fatalf("review slice JSON = %s, err=%v", data, err)
+	}
+}
+
+func TestInspectRejectsInconsistentOrOversizedConfiguredFilamentArrays(t *testing.T) {
+	base := sliceArchiveOptions{gcode: "G1 X1\n", model: modelXML(), slice: sliceXML()}
+	for _, project := range []string{
+		`{"filament_type":["PLA","ABS"],"filament_colour":["#000000"],"filament_settings_id":["PLA","ABS"]}`,
+		`{"filament_type":[],"filament_colour":["#000000"]}`,
+		`{"filament_type":[null],"filament_colour":["#000000"]}`,
+		`{"filament_type":["  "],"filament_colour":["#000000"]}`,
+		`{"filament_type":["PLA","PLA","PLA","PLA","PLA","PLA","PLA","PLA","PLA"],"filament_colour":["#000000","#000000","#000000","#000000","#000000","#000000","#000000","#000000","#000000"]}`,
+	} {
+		base.project = project
+		if _, err := Inspect(context.Background(), makeArchive(t, base)); !errors.Is(err, ErrInvalidSlice) {
+			t.Errorf("project %s error = %v, want ErrInvalidSlice", project, err)
+		}
+	}
+}
+
+func TestInspectFallbackCountIncludesUnusedDeclaredFilaments(t *testing.T) {
+	slice := strings.Replace(sliceXML(), `</plate>`, `<filament id="2" type="ABS" color="#FFFFFF" used_for_object="false"/></plate>`, 1)
+	result, err := Inspect(context.Background(), makeArchive(t, sliceArchiveOptions{gcode: "G1 X1\n", model: modelXML(), slice: slice}))
+	if err != nil || result.FilamentCount != 2 || len(result.Filaments) != 1 {
+		t.Fatalf("slice = %+v, err=%v", result, err)
 	}
 }
 

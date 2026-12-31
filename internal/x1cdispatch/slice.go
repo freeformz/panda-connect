@@ -140,13 +140,15 @@ func Inspect(ctx context.Context, archive []byte) (Slice, error) {
 	if info.index != plate || !info.modelPresent || (info.model != "" && info.model != "BL-P001") || info.nozzle != "0.4" {
 		return result, ErrInvalidSlice
 	}
-	if err := crossCheckProject(ctx, entries["Metadata/project_settings.config"], info.filaments, info.model == ""); err != nil {
+	filamentCount, err := crossCheckProject(ctx, entries["Metadata/project_settings.config"], info.filaments, info.maxID, info.model == "")
+	if err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
 		return result, ErrInvalidSlice
 	}
-	return Slice{Plate: plate, Model: "Bambu Lab X1 Carbon", Nozzle: info.nozzle, Filaments: info.filaments}, nil
+	return Slice{Plate: plate, Model: "Bambu Lab X1 Carbon", Nozzle: info.nozzle,
+		Filaments: info.filaments, FilamentCount: filamentCount}, nil
 }
 
 type modelSettings struct {
@@ -162,6 +164,7 @@ type sliceInfo struct {
 	modelPresent bool
 	nozzle       string
 	filaments    []Filament
+	maxID        int
 }
 
 type xmlAttrs struct {
@@ -367,6 +370,10 @@ func parseSliceInfo(ctx context.Context, file *zip.File) (sliceInfo, error) {
 					if filamentErr != nil {
 						return sliceInfo{}, filamentErr
 					}
+					if filament.ID > 8 {
+						return sliceInfo{}, ErrInvalidSlice
+					}
+					result.maxID = max(result.maxID, filament.ID)
 					if ids[filament.ID] {
 						return sliceInfo{}, ErrInvalidSlice
 					}
@@ -486,46 +493,51 @@ func parseFilament(parsed xmlAttrs) (Filament, bool, error) {
 	return Filament{ID: id, Material: material, Color: color}, used, nil
 }
 
-func crossCheckProject(ctx context.Context, file *zip.File, filaments []Filament, requireIdentity bool) error {
+func crossCheckProject(ctx context.Context, file *zip.File, filaments []Filament, maxID int, requireIdentity bool) (int, error) {
 	if file == nil {
 		if requireIdentity {
-			return ErrInvalidSlice
+			return 0, ErrInvalidSlice
 		}
-		return nil
+		return maxID, nil
 	}
 	data, err := readMember(ctx, file)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := checkJSON(data); err != nil {
-		return ErrInvalidSlice
+		return 0, ErrInvalidSlice
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(data, &object); err != nil || object == nil {
-		return ErrInvalidSlice
+		return 0, ErrInvalidSlice
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	if !projectString(object, "printer_model", "Bambu Lab X1 Carbon", requireIdentity) ||
 		!projectString(object, "printer_settings_id", "Bambu Lab X1 Carbon 0.4 nozzle", requireIdentity) ||
 		!projectString(object, "printer_variant", "0.4", requireIdentity) {
-		return ErrInvalidSlice
+		return 0, ErrInvalidSlice
 	}
 	if value, present := object["nozzle_diameter"]; present || requireIdentity {
 		if !present {
-			return ErrInvalidSlice
+			return 0, ErrInvalidSlice
 		}
 		values, ok := jsonStrings(value)
 		if !ok || len(values) != 1 || normalizeNozzle(values[0]) != "0.4" || (requireIdentity && values[0] != "0.4") {
-			return ErrInvalidSlice
+			return 0, ErrInvalidSlice
 		}
 	}
-	if !projectFilamentTypes(object, "filament_type", filaments, requireIdentity) ||
-		!projectFilamentColors(object, "filament_colour", filaments, requireIdentity) {
-		return ErrInvalidSlice
+	count, ok := projectFilamentCount(object)
+	if count == 0 {
+		count = maxID
 	}
-	return nil
+	if !ok || count < len(filaments) || count < maxID ||
+		!projectFilamentTypes(object, "filament_type", filaments, requireIdentity) ||
+		!projectFilamentColors(object, "filament_colour", filaments, requireIdentity) {
+		return 0, ErrInvalidSlice
+	}
+	return count, nil
 }
 
 func projectString(object map[string]json.RawMessage, name, expected string, required bool) bool {
@@ -535,6 +547,31 @@ func projectString(object map[string]json.RawMessage, name, expected string, req
 	}
 	var actual string
 	return json.Unmarshal(value, &actual) == nil && actual == expected
+}
+
+func projectFilamentCount(object map[string]json.RawMessage) (int, bool) {
+	count := 0
+	for _, name := range []string{"filament_type", "filament_colour", "filament_settings_id"} {
+		value, present := object[name]
+		if !present {
+			continue
+		}
+		values, ok := jsonStrings(value)
+		if !ok || len(values) == 0 || len(values) > 8 {
+			return 0, false
+		}
+		for _, entry := range values {
+			if strings.TrimSpace(entry) == "" {
+				return 0, false
+			}
+		}
+		if count == 0 {
+			count = len(values)
+		} else if count != len(values) {
+			return 0, false
+		}
+	}
+	return count, true
 }
 
 func projectFilamentTypes(object map[string]json.RawMessage, name string, filaments []Filament, required bool) bool {

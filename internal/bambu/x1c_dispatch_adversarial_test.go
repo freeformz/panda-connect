@@ -148,7 +148,7 @@ func TestX1CDispatchB4AndExternalMappings(t *testing.T) {
 		x1cdispatch.Slice{Plate: 1, Nozzle: "0.4", Filaments: []x1cdispatch.Filament{{ID: 1, Material: "PETG"}}},
 		external, []x1cdispatch.Selection{{ID: 1, Source: "external"}},
 	)
-	if err != nil || mapped.UseAMS || mapped.Slots != nil {
+	if err != nil || mapped.UseAMS || mapped.Slots != nil || mapped.FilamentCount != 1 {
 		t.Fatalf("external mapping = %+v, err=%v", mapped, err)
 	}
 }

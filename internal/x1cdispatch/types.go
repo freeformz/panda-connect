@@ -2,10 +2,11 @@ package x1cdispatch
 
 // Slice describes a verified single-plate archive. Filament IDs are one-based; do not compress sparse IDs.
 type Slice struct {
-	Plate     int        `json:"plate"`
-	Model     string     `json:"model"`
-	Nozzle    string     `json:"nozzle"`
-	Filaments []Filament `json:"filaments"`
+	Plate         int        `json:"plate"`
+	Model         string     `json:"model"`
+	Nozzle        string     `json:"nozzle"`
+	Filaments     []Filament `json:"filaments"`
+	FilamentCount int        `json:"-"`
 }
 type Filament struct {
 	ID       int    `json:"id"`
@@ -27,8 +28,9 @@ type Inventory struct {
 	Sources  []Source
 }
 type Mapping struct {
-	UseAMS bool
-	Slots  []int
+	UseAMS        bool  `json:"-"`
+	Slots         []int `json:"-"`
+	FilamentCount int   `json:"-"`
 }
 type Review struct {
 	Token   string   `json:"token"`

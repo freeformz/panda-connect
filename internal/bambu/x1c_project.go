@@ -18,27 +18,34 @@ func x1cProjectFile(name string, plate int, mapping x1cdispatch.Mapping, sequenc
 		Unit int `json:"ams_id"`
 		Slot int `json:"slot_id"`
 	}
-	flat := mapping.Slots
-	var detail []tray
+	if mapping.FilamentCount < 1 || mapping.FilamentCount > 8 {
+		return nil, errDispatchRefused
+	}
+	flat := make([]int, mapping.FilamentCount)
+	detail := make([]tray, mapping.FilamentCount)
+	for index := range flat {
+		flat[index] = -1
+		detail[index] = tray{Unit: 255, Slot: 255}
+	}
 	if mapping.UseAMS {
-		var seen [8]bool
-		if len(flat) == 0 || len(flat) > len(seen) {
+		if len(mapping.Slots) == 0 || len(mapping.Slots) > mapping.FilamentCount {
 			return nil, errDispatchRefused
 		}
-		for _, slot := range flat {
+		var seen [8]bool
+		for index, slot := range mapping.Slots {
 			if slot < 0 || slot >= len(seen) || seen[slot] {
 				return nil, errDispatchRefused
 			}
 			seen[slot] = true
-			detail = append(detail, tray{Unit: slot / 4, Slot: slot % 4})
+			flat[index] = slot
+			detail[index] = tray{Unit: slot / 4, Slot: slot % 4}
 		}
 	} else {
-		if len(flat) != 0 {
+		// External is a single explicitly selected non-AMS filament. A tray_now reading is not a mapping.
+		if len(mapping.Slots) != 0 {
 			return nil, errDispatchRefused
 		}
-		// External is a single explicitly selected non-AMS filament. A tray_now reading is not a mapping.
-		flat = []int{-1}
-		detail = []tray{{Unit: 255, Slot: 255}}
+		detail[0] = tray{Unit: 255, Slot: 0}
 	}
 	return json.Marshal(map[string]any{"print": map[string]any{
 		"command": "project_file", "sequence_id": sequence, "subtask_name": subtask,

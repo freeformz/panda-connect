@@ -369,8 +369,14 @@ func inventoryColor(raw inventoryOptional) (string, error) {
 // Map validates explicit per-filament source selections and converts AMS labels
 // A1..B4 to firmware slots 0..7. It never chooses a source by matching data.
 func Map(slice Slice, inventory Inventory, selections []Selection) (Mapping, error) {
-	if len(slice.Filaments) == 0 || len(selections) != len(slice.Filaments) || slice.Nozzle == "" ||
-		slice.Nozzle != inventory.Nozzle || len(inventory.Sources) == 0 || inventory.Revision == "" {
+	count := slice.FilamentCount
+	if count == 0 {
+		// Preserve the direct-call behavior for callers that construct a Slice rather than
+		// obtaining one from Inspect. Inspected archives always carry a bounded count.
+		count = len(slice.Filaments)
+	}
+	if len(slice.Filaments) == 0 || count < len(slice.Filaments) || count > 8 || len(selections) != len(slice.Filaments) ||
+		slice.Nozzle == "" || slice.Nozzle != inventory.Nozzle || len(inventory.Sources) == 0 || inventory.Revision == "" {
 		return Mapping{}, errInvalidMapping
 	}
 	if _, err := parseNozzle(inventoryOptional{Present: true, Raw: json.RawMessage(strconv.Quote(inventory.Nozzle))}); err != nil {
@@ -443,12 +449,12 @@ func Map(slice Slice, inventory Inventory, selections []Selection) (Mapping, err
 		}
 	}
 	if useExternal {
-		return Mapping{UseAMS: false, Slots: nil}, nil
+		return Mapping{UseAMS: false, FilamentCount: count}, nil
 	}
 	if !useAMS {
 		return Mapping{}, errInvalidMapping
 	}
-	return Mapping{UseAMS: true, Slots: slots}, nil
+	return Mapping{UseAMS: true, Slots: slots, FilamentCount: count}, nil
 }
 
 func validSourceLabel(label string) bool { return label == "external" || validAMSSource(label) }

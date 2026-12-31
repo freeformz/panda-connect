@@ -122,7 +122,7 @@ func TestMapExternalIsOneFilamentAndNoAMS(t *testing.T) {
 	}
 	slice := Slice{Nozzle: "0.4", Filaments: []Filament{{ID: 1, Material: "PETG"}}}
 	mapping, err := Map(slice, inventory, []Selection{{ID: 1, Source: "external"}})
-	if err != nil || mapping.UseAMS || mapping.Slots != nil {
+	if err != nil || mapping.UseAMS || mapping.Slots != nil || mapping.FilamentCount != 1 {
 		t.Fatalf("external mapping = %+v, err=%v", mapping, err)
 	}
 	multi := Slice{Nozzle: "0.4", Filaments: []Filament{{ID: 1, Material: "PETG"}, {ID: 2, Material: "PLA"}}}
