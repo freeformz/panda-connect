@@ -475,7 +475,8 @@ private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independen
 3. Verify the slice is trusted, the bed is clear, the correct plate is installed
    and the physical sources match. Bed type is automatic and bed leveling is
    requested. Timelapse, flow and vibration calibration, and layer inspection
-   are not requested. Type `start` and choose **Start print** once.
+   are not requested. Confirm that the build plate is clear and ready, then choose
+   **Start print** once. Selecting a source or checking the box never starts a print.
 
 Only single-plate, single-nozzle 0.4 mm slices are supported. Use the upload
 filename and archive limits. The G-code member, model and slice metadata must
@@ -579,7 +580,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.3`, license
+- **Module identity:** short name `panda-connect`, version `0.7.4`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -653,7 +654,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.3.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.4.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

@@ -7,12 +7,8 @@
   let snapshot = $state.raw(null);
   let review = $state.raw(null);
   let status = $state('');
-  let loading = $state(false);
   let busy = $state(false);
-  let trusted = $state(false);
   let clearBed = $state(false);
-  let physical = $state(false);
-  let confirmation = $state('');
   let reviewExpired = $state(false);
   let selections = $state({});
   let expiryTimer;
@@ -20,7 +16,7 @@
   let request;
 
   const eligible = $derived(snapshot?.eligible === true);
-  const ready = $derived(review && !reviewExpired && trusted && clearBed && physical && confirmation === 'start'
+  const ready = $derived(review && !reviewExpired && clearBed
     && used.every(filament => selections[filament.id])
     && new Set(used.map(filament => selections[filament.id])).size === used.length);
   const used = $derived(review?.slice?.filaments ?? []);
@@ -43,8 +39,7 @@
     review = null;
     reviewExpired = false;
     status = '';
-    trusted = clearBed = physical = false;
-    confirmation = '';
+    clearBed = false;
     selections = {};
   }
 
@@ -62,6 +57,8 @@
     snapshot = null;
     review = null;
     reviewExpired = false;
+    clearBed = false;
+    selections = {};
     clearTimeout(expiryTimer);
     expiryTimer = undefined;
     status = 'dispatchChecking';
@@ -102,12 +99,11 @@
       expiryTimer = setTimeout(() => {
         reviewExpired = true;
         status = 'dispatchExpired';
-        trusted = clearBed = physical = false;
-        confirmation = '';
+        clearBed = false;
+        selections = {};
       }, 120_000);
       selections = Object.fromEntries(result.slice.filaments.map(filament => [filament.id, '']));
-      trusted = clearBed = physical = false;
-      confirmation = '';
+      clearBed = false;
       status = '';
     } catch (error) {
       if (signal.aborted || current !== generation) return;
@@ -132,8 +128,7 @@
     clearTimeout(expiryTimer);
     expiryTimer = undefined;
     reviewExpired = true;
-    trusted = clearBed = physical = false;
-    confirmation = '';
+    clearBed = false;
     selections = {};
     const current = ++generation;
     request?.abort();
@@ -151,8 +146,7 @@
       expiryTimer = undefined;
       snapshot = null;
       selections = {};
-      trusted = clearBed = physical = false;
-      confirmation = '';
+      clearBed = false;
       return result;
     } catch (error) {
       if (signal.aborted || current !== generation) return;
@@ -222,6 +216,7 @@
             <div><dt>{t('dispatchLayerInspection')}</dt><dd>{t('dispatchOff')}</dd></div>
           </dl>
         </div>
+        <p class="dispatch-reminder">{t('dispatchReminder')}</p>
         <div class="dispatch-sources">
           <h3>{t('dispatchSources')}</h3>
           {#each used as filament (filament.id)}
@@ -238,12 +233,10 @@
             </label>
           {/each}
         </div>
-        <div class="dispatch-attestations">
-          <label><input type="checkbox" data-dispatch-trusted disabled={busy} bind:checked={trusted} /> {t('dispatchTrusted')}</label>
-          <label><input type="checkbox" data-dispatch-bed disabled={busy} bind:checked={clearBed} /> {t('dispatchClearBed')}</label>
-          <label><input type="checkbox" data-dispatch-physical disabled={busy} bind:checked={physical} /> {t('dispatchPhysical')}</label>
-          <label>{t('dispatchTypeStart')} <input data-dispatch-confirm disabled={busy} value={confirmation} oninput={(event) => (confirmation = event.currentTarget.value)} /></label>
-        </div>
+        <label class="dispatch-bed">
+          <input type="checkbox" data-dispatch-bed disabled={busy} bind:checked={clearBed} />
+          <span>{t('dispatchClearBed')}</span>
+        </label>
         <div class="dispatch-actions">
           <button type="button" class="primary" data-dispatch-start disabled={!ready || busy} onclick={start}>{t('dispatchStart')}</button>
           <button type="button" data-dispatch-cancel disabled={busy} onclick={cancel}>{t('uploadCancel')}</button>
@@ -271,12 +264,12 @@
   dt { color: var(--muted-foreground, inherit); font-size: .8rem; }
   dd { margin: 0; overflow-wrap: anywhere; }
   code { font-size: .8rem; word-break: break-all; }
-  .dispatch-settings, .dispatch-sources { margin-top: 1rem; }
+  .dispatch-settings, .dispatch-reminder, .dispatch-sources { margin-top: 1rem; }
+  .dispatch-reminder { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .dispatch-sources label { display: grid; grid-template-columns: minmax(8rem, 1fr) auto minmax(8rem, 12rem); align-items: center; gap: .6rem; padding: .35rem 0; }
   .dispatch-sources small { color: var(--muted-foreground, inherit); }
-  .dispatch-sources select, .dispatch-attestations input:not([type=checkbox]) { min-height: 2.4rem; font: inherit; color: inherit; background: var(--card, Canvas); border: 1px solid var(--input, #888); border-radius: .5rem; padding: .35rem .55rem; }
-  .dispatch-attestations { display: grid; gap: .55rem; margin-top: 1rem; }
-  .dispatch-attestations label { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .dispatch-sources select { min-height: 2.4rem; font: inherit; color: inherit; background: var(--card, Canvas); border: 1px solid var(--input, #888); border-radius: .5rem; padding: .35rem .55rem; }
+  .dispatch-bed { display: flex; align-items: center; gap: .5rem; margin-top: 1rem; cursor: pointer; }
   .dispatch-actions { display: flex; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }
   @container (width < 32rem) { .dispatch-sources label { grid-template-columns: 1fr; } .dispatch-sources select { width: 100%; } }
 </style>
