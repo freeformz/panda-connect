@@ -18,7 +18,7 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.5.0")
+	X1CModuleVersion = extension.Version("0.6.0")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
@@ -75,6 +75,7 @@ func canonicalUUIDv4(id string) bool {
 func X1CBaseline() connectorapi.Set {
 	baseline := connectorapi.Set{VerbSendStateInfo: {Flag: true}, connectorapi.VerbFileUpload: {Flag: true}}
 	maps.Copy(baseline, x1cReadCapabilities())
+	maps.Copy(baseline, x1cControlCapabilities())
 	return baseline
 }
 
@@ -83,12 +84,15 @@ func X1CDialect() connectorapi.Dialect {
 	names := []string{"IDLE", "BUSY", "PRINTING", "PAUSED", "FINISHED", "ERROR", "UNKNOWN"}
 	set := connectorapi.StateSet{}
 	for _, name := range names {
+		accepts := []connectorapi.Capability{VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo}
+		switch name {
+		case "PRINTING":
+			accepts = append(accepts, VerbPausePrint, VerbStopPrint)
+		case "PAUSED":
+			accepts = append(accepts, VerbResumePrint, VerbStopPrint)
+		}
 		set.States = append(set.States, connectorapi.DeviceState{
-			Name:        connectorapi.StateName(name),
-			DisplayName: name,
-			Accepts: []connectorapi.Capability{
-				VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo,
-			},
+			Name: connectorapi.StateName(name), DisplayName: name, Accepts: accepts,
 		})
 		for _, next := range names {
 			if name != next {
@@ -108,19 +112,20 @@ func X1CDialect() connectorapi.Dialect {
 	}
 }
 
-// X1CMonitor monitors the X1 Carbon with optional storage, uploads and camera support. It never dispatches prints.
+// X1CMonitor monitors the X1 Carbon with optional storage, uploads, camera and print controls. It never dispatches prints.
 type X1CMonitor struct {
-	driver          *Driver
-	readOnlyStorage bool
-	allowUploads    bool
-	storageRoots    map[string]string // Exact OTA firmware to verified card root.
-	jobPrefixes     map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
-	openStorage     func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
+	driver             *Driver
+	readOnlyStorage    bool
+	allowUploads       bool
+	allowPrintControls bool
+	storageRoots       map[string]string // Exact OTA firmware to verified card root.
+	jobPrefixes        map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
+	openStorage        func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
 
 	liveCamera    bool
 	nativeCamera  NativeCameraConfig
 	cameras       *X1CCameras     // nil offers no camera
-	cameraScope   context.Context // parent of this driver's camera streams, until retired
+	cameraScope   context.Context // driver generation; retires camera streams and print controls
 	retireCameras context.CancelFunc
 }
 
@@ -129,12 +134,13 @@ var _ connectorapi.Outbound = (*X1CMonitor)(nil)
 // NewX1C constructs an X1C-only monitor driver with strict settings decoding.
 func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	cfg := struct {
-		Timeout         string `json:"timeout"`
-		StaleAfter      string `json:"stale_after"`
-		ReadOnlyStorage bool   `json:"read_only_storage"`
-		AllowUploads    bool   `json:"allow_uploads"`
-		LiveCamera      bool   `json:"live_camera"`
-		NativeCamera    string `json:"native_camera"`
+		Timeout            string `json:"timeout"`
+		StaleAfter         string `json:"stale_after"`
+		ReadOnlyStorage    bool   `json:"read_only_storage"`
+		AllowUploads       bool   `json:"allow_uploads"`
+		AllowPrintControls bool   `json:"allow_print_controls"`
+		LiveCamera         bool   `json:"live_camera"`
+		NativeCamera       string `json:"native_camera"`
 	}{}
 	if raw := bytes.TrimSpace(spec.Config); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -169,6 +175,7 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	monitor := newX1CMonitor(d)
 	monitor.readOnlyStorage = cfg.ReadOnlyStorage
 	monitor.allowUploads = cfg.AllowUploads
+	monitor.allowPrintControls = cfg.AllowPrintControls
 	monitor.liveCamera = cfg.LiveCamera
 	monitor.nativeCamera = native
 	return monitor, nil

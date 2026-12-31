@@ -54,11 +54,11 @@ func (s x1cUploadStorageSession) Send(ctx context.Context, up connectorapi.Uploa
 	}
 }
 
-// Do rejects every verb but a status refresh, including the file reads the host serves through Filesystem.
+// Do leaves file reads to Filesystem. Session.Do checks the granted verbs, arguments and active job.
 func (s x1cStorageSession) Do(ctx context.Context, cmd connectorapi.Command) (connectorapi.Result, error) {
-	if cmd.Verb != VerbSendStateInfo {
+	if cmd.Verb != VerbSendStateInfo && cmd.Verb != VerbPausePrint && cmd.Verb != VerbResumePrint && cmd.Verb != VerbStopPrint {
 		return connectorapi.Result{}, connectorapi.CapabilityNotSupported.
-			New("the X1C monitor runs no command but a status refresh").
+			New("the X1C monitor runs no command but a status refresh or guarded print control").
 			With(fault.StringParam("verb", cmd.Verb.String()))
 	}
 	return s.monitorSession.Do(ctx, cmd)

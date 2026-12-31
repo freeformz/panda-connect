@@ -182,8 +182,14 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 	}
 	s := newSession(d.timeout, d.staleAfter, serial, nil, d.log)
 	if x1c != nil {
+		s.x1cSession = true
+		s.x1cScope = x1c.cameraScope
 		// Set before run starts, which needs it to parse the first report.
 		s.x1cTelemetry = func(firmware connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia) {
+			eligible := x1cControlsEligible(x1c.allowPrintControls, firmware, address, endpoint.Options, profile)
+			s.controlMu.Lock()
+			s.x1cControlsEligible = eligible
+			s.controlMu.Unlock()
 			return x1c.storageTelemetryFor(firmware, endpoint.Options, profile)
 		}
 	}
@@ -264,6 +270,12 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		ceiling = X1CBaseline()
 	}
 	s.caps = model.capabilities().Intersect(ceiling).Intersect(profile)
+	if x1c != nil {
+		eligible := x1cControlsEligible(x1c.allowPrintControls, s.identity.Firmware, address, endpoint.Options, profile)
+		if eligible {
+			maps.Copy(s.caps, x1cControlCapabilities().Intersect(profile))
+		}
+	}
 	if model.storage && x1c == nil {
 		s.storage, err = storageEndpoint(address, endpoint.Options, tlsConfig)
 		if err != nil {
@@ -296,6 +308,11 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 	}
 	success = true
 	if x1c != nil {
+		if s.caps.Has(VerbPausePrint) {
+			go s.watchControlEvidence()
+		}
+		stopRetirement := context.AfterFunc(x1c.cameraScope, s.retireControls)
+		context.AfterFunc(s.life, func() { stopRetirement() })
 		x1c.registerCamera(s, address, endpoint.Options)
 	}
 	if model.monitorOnly() || x1c != nil {

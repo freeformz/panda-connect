@@ -18,7 +18,7 @@ connection, the Bambu Connect app, or a local Prusa Connect checkout. The
 | --- | --- |
 | H3C (`01.01.03.00`) | Live monitoring, PrintTool and AMS 3H inventory, FTPS browsing, and H.264 video over WebRTC. The live API returned control descriptors and rejected invalid inputs. Valid controls, uploads, and print starts have only been tested with a printer fake. |
 | A1 mini (`01.07.02.00`) and P2S (`01.02.00.00`) | Read-only monitoring tested with fakes. The firmware versions come from fixtures. |
-| X1 Carbon (`01.12.01.00`) | Live read-only monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. Opt-in [root browsing and file previews](#x1-carbon-storage-and-previews) since `0.1.2`; `0.1.3` handles missing cards. `0.2.0` adds the Panda Connect browser; `0.3.0` adds an [on-demand camera](#x1-carbon-live-camera); `0.4.0` integrates it with **Cameras** and **Now**; `0.5.0` adds an opt-in [Panda page upload flow](#x1-carbon-uploads). Storage, uploads and camera are off by default. |
+| X1 Carbon (`01.12.01.00`) | Live monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. Opt-in [root browsing and file previews](#x1-carbon-storage-and-previews) since `0.1.2`; `0.1.3` handles missing cards. `0.2.0` adds the Panda Connect browser; `0.3.0` adds an [on-demand camera](#x1-carbon-live-camera); `0.4.0` integrates it with **Cameras** and **Now**; `0.5.0` adds [uploads](#x1-carbon-uploads); `0.6.0` adds [active job controls](#x1-carbon-job-controls). Storage, uploads, camera and controls are off by default. |
 | A1, A2L, P1P, P1S, X1, X1E, X2D, H2S, H2D, H2D Pro, H2C | Read-only profiles with synthetic handshake coverage. Monitoring is unverified. |
 
 In the in-process driver, read-only profiles report printer state, nozzle and
@@ -211,7 +211,7 @@ go run ./cmd/panda-connect-probe \
 ## Out-of-process X1C monitor module (Prusa Connect v0.1.0-beta.4)
 
 `cmd/panda-connect-module` packages a Bambu Lab X1 Carbon monitor with optional
-storage browsing and upload support as an external `kind: driver` module over
+storage, camera and job controls as an external `kind: driver` module over
 `sdk/driverwire` and `sdk/routesapi` for
 stock Prusa Connect `v0.1.0-beta.4` (`go 1.27.5`, SDK `v0.1.0-beta.4`). It is
 separate from the in-process H3C-capable driver and custom `server/` build.
@@ -231,10 +231,10 @@ disconnect while paused and server restarts during printing and after completion
 The repository includes reduced synthetic fixtures for the driver replay tests,
 not raw captures or a stock server installation.
 
-Status refresh is the only command. The module has no print controls or filament
-usage counters. An eligible `0.5.0` session can upload a validated slice through
-the Panda page; it never dispatches or starts a print. AMS material readings are
-not spool assignments. Stock beta.4 uses the module's baseline directly, so the
+By default the module only monitors the printer and refreshes status. Uploading
+a slice never starts a print. The optional controls apply only to an existing
+job. There is no print dispatch or filament accounting. AMS material readings
+are not spool assignments. Stock beta.4 uses the module's baseline directly, so the
 UI can report that no capability profile matched even while monitoring works.
 
 ### X1 Carbon storage and previews
@@ -418,6 +418,40 @@ was refused while the partial file remained. The offline installer upgraded
 from `0.4.0` and rolled back with uploads both disabled and enabled, preserving
 browsing, live camera settings and a synthetic native camera binding.
 
+### X1 Carbon job controls
+
+**Experimental and off by default.** Set the module option `allow_print_controls`
+to `true` and reconnect. This requires a pinned X1 Carbon on `01.12.01.00`, a private
+IPv4 endpoint and a host profile granting the controls and their arguments. It does
+not require storage, uploads or camera access.
+
+Use **Panda Connect** with permission to operate the printer. Check the printer and
+job before confirming. Pause applies to a running job, resume to a paused one, and
+cancel to either. **Cancel ends the print and loses its progress.** No temperature,
+movement, start or queue commands are added.
+
+Stock beta.4 can display generic controls even when the module option is off.
+Its built-in buttons do not supply the job ID or single-use token and cannot run
+these commands. The Panda page sends those arguments through the same Connect
+command API. The token binds a request to the driver's observation of a particular
+job and state in this connection. It is not a credential. Cancel also requires
+`confirm=stop`. Type `stop` in the confirmation dialog. Refresh the page after
+sending a command to see the next available actions. The token expires after two
+minutes; if the print or connection changes, refresh and confirm again.
+
+The driver requests a full status report before sending. It needs both a matching
+printer acknowledgement and fresh, same-job telemetry before reporting success.
+For cancel, only a clean `FAILED` report qualifies, not ordinary `FINISH`. This
+is not evidence of how a particular firmware classifies cancelled prints. An
+isolated stock beta.4 host and Chrome exercised all three actions with a simulated
+printer, including explicit cancel confirmation and stale-token rejection.
+
+The printer protocol acts on the current job, not a supplied job ID. Software
+checks cannot make the final check and printer action atomic. Do not operate the
+printer from another client at the same time. If the outcome is uncertain, inspect
+the printer before taking further action. Closing the page cannot undo a command.
+Control behavior on physical hardware has not been verified.
+
 ### X1 Carbon live camera
 
 **Off by default, independent of storage.** Starting with `0.3.0`, open **Panda Connect** over HTTPS, select
@@ -485,7 +519,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.5.0`, license
+- **Module identity:** short name `panda-connect`, version `0.6.0`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -493,17 +527,17 @@ Safari showed the standby illustration and Live button on both tabs without star
   (`driver.dialect` / `driver.baseline`) and `internal/bambu.X1CMonitor` allow
   only model `X1 Carbon` (exact `ota.product_name` `Bambu Lab X1-Carbon`) and
   declare `core.command.send_state_info`, `core.command.send_info`,
-  `core.command.send_file_info` and the non-sequential `core.feature.file_upload` as
-  the ceiling. A session gets only status refresh unless it is [eligible for
-  storage](#x1-carbon-storage-and-previews); `Transfers` is added only to an
-  upload-eligible session. All 7 normalized states declare only autonomous
-  transitions and accept the three command verbs.
+  `core.command.send_file_info`, non-sequential `core.feature.file_upload`,
+  and the job-bound `core.command.pause_print`, `core.command.resume_print` and
+  `core.command.stop_print` as the ceiling. The driver checks storage and controls
+  independently. Only upload-eligible sessions implement `Transfers`. Only `PRINTING`
+  and `PAUSED` declare job controls.
   H3C, A1 mini, P2S, unhyphenated `Bambu Lab X1 Carbon`, and unknown models are
   refused after `get_version` before `pushall`. No print-dispatch command is
   exposed; `Filesystem` is exposed only by an eligible session.
 - **Module settings (`options`):** optional `timeout` (`duration`, default
   `15s`), `stale_after` (`duration`, default `2m0s`), `read_only_storage`,
-  `allow_uploads` and `live_camera` (all `bool`, default `false`), and
+  `allow_uploads`, `allow_print_controls` and `live_camera` (all `bool`, default `false`), and
   `native_camera` (string, empty by default). Unknown fields and
   non-positive durations are rejected. Diagnostics log only to stderr; stdout
   carries only the wire handshake and RPC stream.
@@ -555,9 +589,9 @@ existing release directory, and writes:
 
 - `$OUT_DIR/panda-connect/module.yaml`
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
-- `$OUT_DIR/panda-connect/ui/` (browser entry, page, native camera view, reader, upload client, player and English/German translations)
+- `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.5.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.6.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

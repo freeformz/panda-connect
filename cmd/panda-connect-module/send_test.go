@@ -42,8 +42,9 @@ func newSendTestSession(waitForCancel bool) *sendTestSession {
 
 func (s *sendTestSession) Identity() connectorapi.Identity          { return connectorapi.Identity{} }
 func (s *sendTestSession) Capabilities() (connectorapi.Set, uint64) { return nil, 0 }
-func (s *sendTestSession) Do(context.Context, connectorapi.Command) (connectorapi.Result, error) {
-	return connectorapi.Result{}, nil
+func (s *sendTestSession) Do(ctx context.Context, _ connectorapi.Command) (connectorapi.Result, error) {
+	err := s.wait(ctx)
+	return connectorapi.Result{OK: err == nil}, err
 }
 func (s *sendTestSession) State() <-chan connectorapi.StatePatch { return s.state }
 
@@ -54,6 +55,10 @@ func (s *sendTestSession) Close() error {
 }
 
 func (s *sendTestSession) Send(ctx context.Context, _ connectorapi.Upload) error {
+	return s.wait(ctx)
+}
+
+func (s *sendTestSession) wait(ctx context.Context) error {
 	close(s.started)
 	if !s.waitForCancel {
 		return nil
@@ -104,7 +109,8 @@ func newSendWire(t *testing.T, waitForCancel bool) *sendWire {
 		t.Fatal(err)
 	}
 	methods := module.Handlers()
-	methods[driverwire.MethodSend] = sendWithCancellation(methods[driverwire.MethodSend])
+	methods[driverwire.MethodSend] = cancelOnStreamEnd(methods[driverwire.MethodSend])
+	methods[driverwire.MethodDo] = cancelOnStreamEnd(methods[driverwire.MethodDo])
 	child, err := wirerpc.NewConn(childEnd, wirerpc.Options{Role: wirerpc.RoleChild, Methods: methods})
 	if err != nil {
 		t.Fatal(err)
@@ -191,5 +197,46 @@ func TestSendSuccessDoesNotWaitForTheCallStream(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("successful send waited for the call stream to end")
+	}
+}
+
+func TestCommandCallStream(t *testing.T) {
+	for _, abandon := range []bool{false, true} {
+		wire := newSendWire(t, abandon)
+		session, err := wire.client.Connect(wire.ctx, wire.host, wire.host.Done(), connectorapi.Endpoint{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(wire.ctx, 2*time.Second)
+		done := make(chan error, 1)
+		go func() {
+			result, err := session.Do(ctx, connectorapi.Command{Verb: "core.command.send_state_info"})
+			if err == nil && !result.OK {
+				err = errors.New("command refused")
+			}
+			done <- err
+		}()
+		select {
+		case <-wire.session.started:
+		case <-ctx.Done():
+			cancel()
+			t.Fatal("command did not start")
+		}
+		if abandon {
+			cancel()
+			select {
+			case err := <-wire.session.stopped:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("driver.do cancellation: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("module did not notice abandoned command")
+			}
+		}
+		err = <-done
+		cancel()
+		if (err != nil) != abandon {
+			t.Fatalf("abandon=%v, host error=%v", abandon, err)
+		}
 	}
 }

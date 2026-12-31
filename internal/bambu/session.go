@@ -50,6 +50,17 @@ type Session struct {
 	controlLock         chan struct{}
 	controlMu           sync.Mutex
 	pendingControl      *pendingControl
+	controlToken        string
+	controlTokenAt      time.Time
+	controlJobID        string
+	controlTask         string
+	controlSubtask      string
+	controlStart        string
+	controlState        string
+	controlGcode        string
+	controlSafe         bool
+	controlAlerts       bool
+	controlFullAt       time.Time
 	inventoryRevision   uint64
 	values              map[string]string
 	storage             *storageAccess
@@ -58,10 +69,16 @@ type Session struct {
 	storageChanged      chan struct{}
 	life                context.Context
 	cancelLife          context.CancelFunc
+	x1cScope            context.Context
 	approvals           map[string]PrintApproval
 	// run selects storage telemetry once after identification, before signaling initialState to Connect.
-	x1cTelemetry func(connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia)
-	x1cMedia     *x1cMedia
+	x1cTelemetry        func(connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia)
+	x1cMedia            *x1cMedia
+	x1cSession          bool
+	x1cControlsEligible bool
+	controlEnabledSent  bool
+	controlUpdates      chan struct{}
+	controlRefresh      chan struct{}
 }
 
 var (
@@ -78,7 +95,8 @@ func newSession(timeout, stale time.Duration, serial string, caps connectorapi.S
 		done: make(chan struct{}), exited: make(chan struct{}), identified: make(chan identityAnswer, 1),
 		initialState: make(chan struct{}), reportSignal: make(chan struct{}), refreshLock: make(chan struct{}, 1),
 		controlLock: make(chan struct{}, 1), values: make(map[string]string),
-		transferLock: make(chan struct{}, 1), storageChanged: make(chan struct{}, 1), life: life, cancelLife: cancel,
+		transferLock: make(chan struct{}, 1), storageChanged: make(chan struct{}, 1),
+		controlUpdates: make(chan struct{}, 1), controlRefresh: make(chan struct{}, 1), life: life, cancelLife: cancel,
 	}
 }
 
@@ -128,6 +146,9 @@ func (s *Session) Do(ctx context.Context, cmd connectorapi.Command) (connectorap
 		if checked.Verb == connectorapi.VerbSendFileInfo {
 			_, err := s.List(ctx, checked.Args["path"])
 			return connectorapi.Result{OK: err == nil}, err
+		}
+		if s.x1cSession {
+			return s.x1cControl(ctx, checked)
 		}
 		return s.control(ctx, checked)
 	}
@@ -204,6 +225,17 @@ func (s *Session) run() {
 		case output <- patch:
 			delete(pending, patch.Path)
 			order = order[1:]
+		case <-s.controlUpdates:
+			// Render the latest snapshot, never a delayed clear for a previous token.
+			s.controlMu.Lock()
+			updates := s.controlPatches(true, true)
+			s.controlMu.Unlock()
+			for _, update := range updates {
+				if _, exists := pending[update.Path]; !exists {
+					order = append(order, update.Path)
+				}
+				pending[update.Path] = update.Value
+			}
 		case received := <-s.incoming:
 			frame := received.data
 			if !json.Valid(frame) {
@@ -231,7 +263,9 @@ func (s *Session) run() {
 				}
 				continue
 			}
-			if model.controls || model.dispatch {
+			if s.x1cSession {
+				s.x1cControlReply(frame, received.at)
+			} else if model.controls || model.dispatch {
 				s.controlReply(frame, received.at)
 			}
 			patches, full, status, err := parse(frame)
@@ -249,6 +283,9 @@ func (s *Session) run() {
 			}
 			if model.controls || model.dispatch {
 				s.observeControl(patches, received.at)
+			}
+			if s.x1cSession {
+				patches = append(patches, s.updateX1CControls(frame, patches, full, received.at)...)
 			}
 			if s.x1cMedia != nil {
 				var state []byte

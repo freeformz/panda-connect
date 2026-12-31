@@ -59,6 +59,7 @@ func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 			Flag: true, Kind: connectorapi.KindString, HasLimit: true, Limit: 1024,
 		},
 	}
+	maps.Copy(want, x1cControlCapabilities())
 	if !reflect.DeepEqual(base, want) {
 		t.Fatalf("unexpected X1C baseline: %v", base)
 	}
@@ -80,6 +81,12 @@ func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 	}
 	for _, state := range d.States.States {
 		want := []connectorapi.Capability{VerbSendStateInfo, connectorapi.VerbSendInfo, connectorapi.VerbSendFileInfo}
+		switch state.Name {
+		case "PRINTING":
+			want = append(want, VerbPausePrint, VerbStopPrint)
+		case "PAUSED":
+			want = append(want, VerbResumePrint, VerbStopPrint)
+		}
 		if !reflect.DeepEqual(state.Accepts, want) {
 			t.Fatalf("state %s accepts %v, want %v", state.Name, state.Accepts, want)
 		}

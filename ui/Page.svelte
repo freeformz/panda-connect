@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
   import { inspect, listPrinters, loadPreview } from './reader.js';
+  import { readControls, sendControl } from './controls.js';
   import { uploadSlice } from './upload.js';
 
   let { host } = $props();
@@ -48,6 +49,18 @@
   let metadata;
   let playback;
   const unplayable = ['cameraTrust', 'cameraUnsupported', 'cameraInsecure'];
+
+  let controlsSnapshot = $state.raw(null);
+  let controlsStatus = $state('');
+  let controlRequest;
+  let controlActionRequest;
+  let controlAction = $state('');
+  let controlStopConfirmation = $state('');
+  let controlGeneration = 0;
+  let controlBusy = $state(false);
+  const controlsReady = $derived(controlsSnapshot?.phase === 'ready');
+  const controlsActionReady = $derived(controlsReady && !controlBusy && !uploading && !refreshing);
+  const knownControlErrors = ['controlsTimeout', 'controlsUnavailable', 'controlsDisabled'];
 
   const visible = $derived.by(() => {
     const text = query.trim().normalize().toLowerCase();
@@ -114,7 +127,7 @@
   function chooseUpload(event) {
     const [file] = event.currentTarget.files ?? [];
     event.currentTarget.value = '';
-    if (!file || !uploadInspection?.writable || !printer || uploading) return;
+    if (!file || !uploadInspection?.writable || !printer || uploading || controlBusy || refreshing || controlAction) return;
     uploadFile = file;
     uploadStatus = 'uploadConfirm';
     uploadPhase = '';
@@ -123,7 +136,8 @@
   }
 
   async function upload() {
-    if (!uploadFile || !printer || !uploadInspection?.writable || uploading || host.signal.aborted) return;
+    if (!uploadFile || !printer || !uploadInspection?.writable || uploading || controlBusy || refreshing || controlAction
+        || host.signal.aborted) return;
     if (previewStatus === 'loadingPreview') select(selected);
     request = undefined;
     const generation = ++uploadGeneration;
@@ -227,8 +241,107 @@
     }
   }
 
+  function clearControls() {
+    controlGeneration++;
+    controlRequest?.abort();
+    controlActionRequest?.abort();
+    controlRequest = undefined;
+    controlActionRequest = undefined;
+    controlsSnapshot = null;
+    controlsStatus = '';
+    controlAction = '';
+    controlStopConfirmation = '';
+    controlBusy = false;
+  }
+
+  async function loadControls(device) {
+    clearControls();
+    if (!device || host.signal.aborted) return;
+    const generation = controlGeneration;
+    controlRequest = new AbortController();
+    const { signal } = controlRequest;
+    controlsStatus = 'loadingControls';
+    try {
+      const snapshot = await readControls(host, device, signal);
+      if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
+      controlRequest = undefined;
+      controlsSnapshot = snapshot;
+      controlsStatus = snapshot.phase === 'idle' ? 'controlsIdle'
+        : snapshot.phase === 'ready' ? ''
+        : ['unsafe', 'noRights', 'notReady'].includes(snapshot.phase) ? 'controlsNotReady'
+        : snapshot.phase === 'disabled' ? 'controlsDisabled' : 'controlsUnavailable';
+    } catch (error) {
+      if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
+      controlRequest = undefined;
+      controlsSnapshot = null;
+      controlsStatus = knownControlErrors.includes(error?.code) ? error.code : 'controlsUnavailable';
+    }
+  }
+
+  function chooseControl(action) {
+    if (!controlsActionReady || !controlsSnapshot.available?.[action] || host.signal.aborted) return;
+    controlAction = action;
+    controlStopConfirmation = '';
+  }
+
+  function cancelControl() {
+    if (controlBusy) return;
+    controlAction = '';
+    controlStopConfirmation = '';
+  }
+
+  async function confirmControl() {
+    if (!controlsActionReady || !controlAction || host.signal.aborted) return;
+    if (controlAction === 'stop' && controlStopConfirmation !== 'stop') return;
+    const displayed = controlsSnapshot;
+    const generation = controlGeneration;
+    let commandAttempted = false;
+    controlBusy = true;
+    controlActionRequest = new AbortController();
+    const { signal } = controlActionRequest;
+    try {
+      // The confirmation is tied to this snapshot, but the command always uses one fresh GET immediately before it.
+      const fresh = await readControls(host, printer, signal);
+      const sameJob = fresh.phase === 'ready' && displayed.device.id === fresh.device.id
+        && displayed.device.capability_epoch === fresh.device.capability_epoch
+        && displayed.jobId === fresh.jobId && displayed.token === fresh.token
+        && displayed.state['/state'] === fresh.state['/state']
+        && displayed.state['/bambu/gcode_state'] === fresh.state['/bambu/gcode_state']
+        && displayed.current?.id === fresh.current?.id
+        && displayed.current?.state === fresh.current?.state;
+      if (!sameJob || !fresh.available?.[controlAction]) {
+        throw Object.assign(new Error('controlsChanged'), { code: 'controlsChanged' });
+      }
+      commandAttempted = true;
+      await sendControl(host, fresh, controlAction, signal);
+      if (signal.aborted || controlGeneration !== generation) return;
+      controlsSnapshot = null;
+      controlsStatus = 'controlSent';
+      controlAction = '';
+      controlStopConfirmation = '';
+    } catch (error) {
+      if (!signal.aborted && !host.signal.aborted && controlGeneration === generation) {
+        controlsSnapshot = null;
+        if (!commandAttempted) {
+          controlsStatus = error?.code === 'controlsChanged' ? 'controlsChanged'
+            : knownControlErrors.includes(error?.code) ? error.code : 'controlsUnavailable';
+        } else {
+          controlsStatus = error?.code === 'controlsRefused' ? 'controlsRefused' : 'controlsUncertain';
+        }
+        controlAction = '';
+        controlStopConfirmation = '';
+      }
+    } finally {
+      if (controlActionRequest?.signal === signal) {
+        controlActionRequest = undefined;
+        controlBusy = false;
+      }
+    }
+  }
+
   async function refresh(device, preserveUpload = false) {
-    if (host.signal.aborted || (!device && refreshing) || (uploading && !preserveUpload)) return;
+    if (host.signal.aborted || controlBusy || (!device && refreshing) || (uploading && !preserveUpload)) return;
+    clearControls();
     // Every refresh, Retry included, stops the camera on purpose: the printer is revalidated before another Play.
     hideCamera();
     reset(device ? 'loadingFiles' : 'loadingPrinters', preserveUpload);
@@ -252,6 +365,7 @@
         return;
       }
       preferredId = printer.id;
+      loadControls(printer);
       findCamera(printer);
       status = 'loadingFiles';
       const result = await inspect(host, printer, signal);
@@ -298,6 +412,7 @@
   onMount(() => {
     function dispose() {
       hideCamera();
+      clearControls();
       reset('');
       printer = null;
       printers = [];
@@ -325,7 +440,7 @@
     </div>
     <div class="controls">
       {#if printers.length > 1 || (printers.length && !printer)}
-        <select aria-label={t('printer')} disabled={uploading} onchange={(event) => refresh(printers[event.currentTarget.value])}>
+        <select aria-label={t('printer')} disabled={uploading || controlBusy} onchange={(event) => refresh(printers[event.currentTarget.value])}>
           {#if !printer}
             <option value="" disabled selected>{t('choosePrinter')}</option>
           {/if}
@@ -336,7 +451,7 @@
       {:else if printer}
         <bdi>{label(printer)}</bdi>
       {/if}
-      <button type="button" disabled={refreshing || uploading} onclick={() => refresh()}>
+      <button type="button" disabled={refreshing || uploading || controlBusy} onclick={() => refresh()}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M21 4v6h-6m6 0a9 9 0 1 0-2 8" />
         </svg>
@@ -344,6 +459,58 @@
       </button>
     </div>
   </header>
+
+  {#if controlsReady || controlsStatus === 'controlsIdle' || controlsStatus === 'controlsNotReady'
+      || controlsStatus === 'controlsDisabled' || controlsStatus === 'controlsUnavailable'
+      || controlsStatus === 'controlSent' || controlsStatus === 'controlsChanged' || controlsStatus === 'controlsRefused'
+      || controlsStatus === 'controlsUncertain'
+      || controlsStatus === 'controlsTimeout'}
+    <section class="panel controls-panel" aria-label={t('printControlsTitle')}>
+      <div class="bar">
+        <div>
+          <h2>{t('printControlsTitle')}</h2>
+          {#if controlsReady}<p>{t('printControlsGuidance')}</p>{/if}
+        </div>
+        {#if controlsReady}
+          <div class="control-actions" aria-label={t('printControlsActions')}>
+            {#if controlsSnapshot.available.pause}
+              <button type="button" data-action="pause" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('pause')}>{t('pausePrint')}</button>
+            {/if}
+            {#if controlsSnapshot.available.resume}
+              <button type="button" data-action="resume" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('resume')}>{t('resumePrint')}</button>
+            {/if}
+            {#if controlsSnapshot.available.stop}
+              <button type="button" class="danger" data-action="stop" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('stop')}>{t('stopPrint')}</button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+      {#if controlsStatus === 'controlsIdle'}
+        <p class="control-status" role="status">{t('controlsIdle')}</p>
+      {:else if controlsStatus === 'controlSent'}
+        <p class="control-status" role="status">{t('controlSent')}</p>
+      {:else if controlsStatus && !controlsReady}
+        <p class="control-status" role="status">{t(controlsStatus)}</p>
+      {/if}
+      {#if controlAction && controlsActionReady}
+        <div class="control-confirm" role="dialog" aria-label={t('controlConfirmTitle')}>
+          <p>{t('controlConfirm', { action: t(`${controlAction}Print`), printer: label(printer), job: controlsSnapshot.current?.display_name || controlsSnapshot.jobId })}</p>
+          {#if controlAction === 'stop'}
+            <p class="stop-warning">{t('stopWarning')}</p>
+            <label class="stop-confirm">{t('stopConfirmLabel')}
+              <input name="confirm-stop" value={controlStopConfirmation} oninput={(event) => (controlStopConfirmation = event.currentTarget.value)} />
+            </label>
+          {/if}
+          <div class="control-confirm-actions">
+            <button type="button" data-action="confirm" class="primary"
+              disabled={controlBusy || (controlAction === 'stop' && controlStopConfirmation !== 'stop')}
+              onclick={confirmControl}>{t('controlConfirmButton')}</button>
+            <button type="button" data-action="cancel" disabled={controlBusy} onclick={cancelControl}>{t('uploadCancel')}</button>
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   {#if camera}
     <section class="panel camera" aria-label={t('camera')}>
@@ -373,7 +540,7 @@
           <p>{t('uploadStockPicker')}</p>
           <p>{t('uploadLimit')}</p>
         </div>
-        {#if uploadInspection?.writable && !uploading && uploadStatus !== 'uploadConfirm'}
+        {#if uploadInspection?.writable && !uploading && !controlBusy && !controlAction && uploadStatus !== 'uploadConfirm'}
           <label class="picker">
             <input type="file" accept=".3mf" onchange={chooseUpload} />
             {t('uploadChoose')}
@@ -406,7 +573,7 @@
     <div class="notice panel">
       <p role="status">{t(status)}</p>
       {#if errors.includes(status)}
-        <button type="button" onclick={() => refresh()}>{t('retry')}</button>
+        <button type="button" disabled={controlBusy || refreshing || uploading} onclick={() => refresh()}>{t('retry')}</button>
       {/if}
     </div>
   {:else if files.length}
@@ -553,6 +720,15 @@
   label.current { background: var(--selected, #4e81f82b); color: var(--selected-foreground, inherit);
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
   label.current span { color: inherit; }
+  .controls-panel { margin-bottom: 1rem; padding: .8rem 1rem; }
+  .controls-panel p { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .control-actions, .control-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+  .control-actions .danger { border-color: var(--destructive, #c33); }
+  .control-confirm { margin-top: .8rem; padding-top: .8rem; border-top: var(--line); }
+  .control-confirm > p { margin-bottom: .65rem; }
+  .stop-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .65rem; }
+  .stop-confirm input { min-height: 2.4rem; font: inherit; color: inherit; background: var(--card, Canvas);
+    border: 1px solid var(--input, #888); border-radius: .5rem; padding: .4rem .6rem; }
   .camera { margin-bottom: 1rem; padding: .6rem 1rem; }
   .upload { margin-bottom: 1rem; padding: 1rem; }
   .upload-head, .upload-actions, .upload-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
@@ -594,7 +770,7 @@
     .filters input { flex-basis: 9rem; font-size: 1rem; }
     .filters select { flex: 1 1 auto; }
     .tools, .detail, label { padding: .75rem; }
-    .camera { padding: .5rem .75rem; }
+    .camera, .controls-panel { padding: .5rem .75rem; }
     .upload { padding: .75rem; }
     .upload-head { align-items: stretch; }
     .picker { width: 100%; }

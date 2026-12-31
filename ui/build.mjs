@@ -29,8 +29,11 @@ const cameraViewSource = await compileSvelte('camera-view.svelte');
 const reader = await readFile(source('reader.js'));
 const upload = await readFile(source('upload.js'));
 const camera = await readFile(source('camera.js'));
-const page = versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload),
-  'camera.js', camera);
+const controls = await readFile(source('controls.js'));
+const page = versionImport(
+  versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload), 'camera.js', camera),
+  'controls.js', controls,
+);
 const cameraView = versionImport(cameraViewSource, 'camera.js', camera);
 const index = versionImport(versionImport(await readFile(source('index.js'), 'utf8'), 'page.js', page),
   'camera-view.js', cameraView);
@@ -40,6 +43,7 @@ await mkdir(new URL('locales/', dist), { recursive: true });
 await writeFile(new URL('reader.js', dist), reader);
 await writeFile(new URL('upload.js', dist), upload);
 await writeFile(new URL('camera.js', dist), camera);
+await writeFile(new URL('controls.js', dist), controls);
 await writeFile(new URL('page.js', dist), page);
 await writeFile(new URL('camera-view.js', dist), cameraView);
 await writeFile(new URL('index.js', dist), index);

@@ -31,7 +31,8 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	defer module.Close()
 
 	maps.Copy(methods, module.Handlers())
-	methods[driverwire.MethodSend] = sendWithCancellation(methods[driverwire.MethodSend])
+	methods[driverwire.MethodSend] = cancelOnStreamEnd(methods[driverwire.MethodSend])
+	methods[driverwire.MethodDo] = cancelOnStreamEnd(methods[driverwire.MethodDo])
 	cameraClient := cameraapi.NewClient(conn)
 	binding := &cameraBinding{}
 	methods[routesapi.MethodServe] = routesapi.Serve(cameraRoutesConfigured(deviceapi.NewClient(conn), cameras,

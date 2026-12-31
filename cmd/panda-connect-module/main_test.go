@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,10 +119,31 @@ func TestModuleManifest(t *testing.T) {
 	if err := dec.Decode(&baseline); err != nil {
 		t.Fatalf("strict decode driver.baseline: %v", err)
 	}
-	if len(baseline.Verbs()) != 4 || !baseline.Has(bambu.VerbSendStateInfo) ||
+	if len(baseline.Verbs()) != 7 || !baseline.Has(bambu.VerbSendStateInfo) ||
 		!baseline.Has(connectorapi.VerbSendInfo) || !baseline.Has(connectorapi.VerbSendFileInfo) ||
 		!baseline.Has(connectorapi.VerbFileUpload) {
 		t.Fatalf("unexpected driver.baseline: %v", baseline)
+	}
+	const prefix = "core.command."
+	for _, action := range []string{"pause_print", "resume_print", "stop_print"} {
+		verb := connectorapi.Capability(prefix + action)
+		if !baseline.Has(verb) {
+			t.Fatalf("expected only job-bound %s", action)
+		}
+		args := map[string]string{"job_id": "task:123", "token": strings.Repeat("b", 32)}
+		if action == "stop_print" {
+			args["confirm"] = "stop"
+		}
+		if _, err := baseline.Validate(connectorapi.Command{Verb: verb, Args: args}); err != nil {
+			t.Fatalf("%s: %v", verb, err)
+		}
+		for key, value := range args {
+			delete(args, key)
+			if _, err := baseline.Validate(connectorapi.Command{Verb: verb, Args: args}); err == nil {
+				t.Fatalf("%s accepted without %s", verb, key)
+			}
+			args[key] = value
+		}
 	}
 	if !reflect.DeepEqual(baseline, bambu.X1CBaseline()) {
 		t.Fatalf("module.yaml baseline differs from bambu.X1CBaseline()")
@@ -132,6 +154,7 @@ func TestModuleManifest(t *testing.T) {
 		{Key: "stale_after", Type: extension.OptionDuration, Default: "2m0s"},
 		{Key: "read_only_storage", Type: extension.OptionBool, Default: "false"},
 		{Key: "allow_uploads", Type: extension.OptionBool, Default: "false"},
+		{Key: "allow_print_controls", Type: extension.OptionBool, Default: "false"},
 		{Key: "live_camera", Type: extension.OptionBool, Default: "false"},
 		{Key: "native_camera", Type: extension.OptionString, Default: ""},
 	}

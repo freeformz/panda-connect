@@ -24,9 +24,11 @@ const (
 )
 
 type pendingControl struct {
-	started                               time.Time
-	sequence, command, path, want, before string
-	answer                                chan connectorapi.Result
+	started                                                   time.Time
+	sequence, command, path, want, before                     string
+	jobID, task, subtask, start, expectedState, expectedGcode string
+	requireFresh, acknowledged                                bool
+	answer                                                    chan connectorapi.Result
 }
 
 type receivedFrame struct {

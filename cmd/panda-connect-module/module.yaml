@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.5.0
+version: 0.6.0
 license: AGPL-3.0-only
 contract_major: 1
 require:
@@ -38,6 +38,12 @@ options:
     summary: >-
       Allow experimental SD card uploads without printing. Requires read_only_storage, a pinned X1 Carbon on
       firmware 01.12.01.00, a private IPv4 endpoint and a host profile granting file upload.
+  - key: allow_print_controls
+    type: bool
+    default: "false"
+    summary: >-
+      Allow experimental pause, resume and cancel for the current X1 Carbon job from the Panda page. Requires
+      pinned firmware 01.12.01.00 and a private IPv4 endpoint. Does not allow starting prints.
   - key: live_camera
     type: bool
     default: "false"
@@ -53,7 +59,7 @@ options:
 platforms:
   - linux_arm64
 title: Panda Connect (X1 Carbon)
-summary: Monitor X1 Carbon printers locally with optional live video, SD card browsing and upload-only transfers.
+summary: Monitor X1 Carbon printers locally with optional video, SD browsing, uploads and active job controls.
 issue_tracker: https://github.com/skaronator/panda-connect/issues
 lifecycle: experimental
 camera_types:
@@ -99,12 +105,16 @@ driver:
             - core.command.send_state_info
             - core.command.send_info
             - core.command.send_file_info
+            - core.command.pause_print
+            - core.command.stop_print
         - state: PAUSED
           display_name: PAUSED
           accepts:
             - core.command.send_state_info
             - core.command.send_info
             - core.command.send_file_info
+            - core.command.resume_print
+            - core.command.stop_print
         - state: FINISHED
           display_name: FINISHED
           accepts:
@@ -208,9 +218,8 @@ driver:
           to: FINISHED
         - from: UNKNOWN
           to: ERROR
-  # This and the dialect are the ceiling, not what a session grants: the driver adds file reads and uploads only to a session
-  # that may browse storage. Stock host beta.4 still advertises them for every session
-  # (https://github.com/prusa3d/prusa-connect/issues/247).
+  # Stock beta.4 may advertise the entire ceiling even when an option is off. Sessions independently enforce
+  # storage and control eligibility (https://github.com/prusa3d/prusa-connect/issues/247).
   baseline:
     core.command.send_state_info:
       flag: true
@@ -225,3 +234,52 @@ driver:
       limit: 1024
     core.feature.file_upload:
       flag: true
+    core.command.pause_print:
+      flag: true
+    core.command.pause_print#job_id:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 128
+    core.command.pause_print#token:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 32
+    core.command.resume_print:
+      flag: true
+    core.command.resume_print#job_id:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 128
+    core.command.resume_print#token:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 32
+    core.command.stop_print:
+      flag: true
+    core.command.stop_print#job_id:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 128
+    core.command.stop_print#token:
+      flag: true
+      kind: string
+      required: true
+      has_limit: true
+      limit: 32
+    core.command.stop_print#confirm:
+      flag: true
+      kind: string
+      supported: [stop]
+      required: true
+      has_limit: true
+      limit: 4
