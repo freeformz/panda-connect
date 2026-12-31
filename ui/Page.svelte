@@ -747,21 +747,21 @@
   .columns > :only-child { grid-column: 1 / -1; }
   .tools, .detail { padding: 1rem; }
   .summary { margin-bottom: .75rem; }
-  .summary span, .detail > p, label span, .preview p { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .summary span, .detail > p, .list label span, .preview p { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .filters input { flex: 1 1 12rem; }
   .filters select { flex: 0 0 auto; }
   .list { max-height: 60dvh; overflow: auto; border-top: var(--line); border-radius: 0 0 .75rem .75rem; }
-  label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .7rem; align-items: center;
+  .list label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .7rem; align-items: center;
     padding: .85rem 1rem; position: relative; }
-  label + label { border-top: var(--line); }
-  label:hover { background: var(--accent, #8882); }
-  label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-  label:has(:focus-visible) { outline-offset: -3px; }
-  label bdi { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-  label span { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  label.current { background: var(--selected, #4e81f82b); color: var(--selected-foreground, inherit);
+  .list label + label { border-top: var(--line); }
+  .list label:hover { background: var(--accent, #8882); }
+  .list label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .list label:has(:focus-visible) { outline-offset: -3px; }
+  .list label bdi { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  .list label span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .list label.current { background: var(--selected, #4e81f82b); color: var(--selected-foreground, inherit);
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
-  label.current span { color: inherit; }
+  .list label.current span { color: inherit; }
   .controls-panel { margin-bottom: 1rem; padding: .8rem 1rem; }
   .controls-panel p { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .control-actions, .control-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
@@ -777,7 +777,8 @@
   .upload-head { justify-content: space-between; }
   .upload-head p, .upload-result { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
   .dropzone { box-sizing: border-box; position: relative; width: min(100%, 22rem); min-width: 0; min-height: 5.5rem; display: grid;
-    place-items: center; align-content: center; gap: .25rem; text-align: center; font: inherit; color: inherit;
+    grid-template-columns: minmax(0, 1fr); place-items: center; align-content: center; gap: .25rem;
+    text-align: center; overflow-wrap: anywhere; font: inherit; color: inherit;
     background: var(--card, Canvas); border: 2px dashed var(--input, #888); border-radius: .6rem; padding: .7rem 1rem; cursor: pointer; }
   .dropzone span, .dropzone strong { pointer-events: none; }
   .dropzone span { color: var(--muted-foreground, inherit); font-size: .875rem; }
@@ -814,7 +815,7 @@
     .filters { flex-wrap: wrap; gap: .45rem; }
     .filters input { flex-basis: 9rem; font-size: 1rem; }
     .filters select { flex: 1 1 auto; }
-    .tools, .detail, label { padding: .75rem; }
+    .tools, .detail, .list label { padding: .75rem; }
     .camera, .controls-panel { padding: .5rem .75rem; }
     .upload { padding: .75rem; }
     .upload-head { align-items: stretch; }
