@@ -579,7 +579,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.2`, license
+- **Module identity:** short name `panda-connect`, version `0.7.3`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -653,7 +653,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.2.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.3.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 
