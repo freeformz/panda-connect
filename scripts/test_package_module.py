@@ -52,7 +52,8 @@ class PackageModuleTest(unittest.TestCase):
         for parent, child in [("index.js", "page.js"), ("index.js", "camera-view.js"),
                               ("page.js", "reader.js"), ("page.js", "upload.js"), ("page.js", "camera.js"),
                               ("page.js", "controls.js"), ("page.js", "dispatch-view.js"),
-                              ("dispatch-view.js", "dispatch.js"), ("camera-view.js", "camera.js")]:
+                              ("dispatch-view.js", "dispatch.js"), ("dispatch.js", "controls.js"),
+                              ("camera-view.js", "camera.js")]:
             version = hashlib.sha256((ui / child).read_bytes()).hexdigest()
             self.assertIn(f"from './{child}?v={version}'", (ui / parent).read_text())
         english, german = (json.loads((ui / "locales" / f"{lang}.json").read_bytes()) for lang in ("en", "de"))

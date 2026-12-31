@@ -433,21 +433,28 @@ job before confirming. Pause applies to a running job, resume to a paused one, a
 cancel to either. **Cancel ends the print and loses its progress.** No temperature,
 movement, start or queue commands are added.
 
-Stock beta.4 can display generic controls even when the module option is off.
-Its built-in buttons do not supply the job ID or single-use token and cannot run
-these commands. The Panda page sends those arguments through the same Connect
-command API. The token binds a request to the driver's observation of a particular
-job and state in this connection. It is not a credential. Cancel also requires
-`confirm=stop`. Type `stop` in the confirmation dialog. Refresh the page after
-sending a command to see the next available actions. The token expires after two
-minutes; if the print or connection changes, refresh and confirm again.
+**Use Panda Connect → Cancel print, not the stock Stop print button.** Type
+`stop` in Panda's confirmation dialog. Stock beta.4 can display generic controls
+even when the module option is off. Its buttons send no job ID, token or stop
+confirmation. `core.validation/ARGUMENT_MISSING` means Connect rejected that
+request before it reached the printer. It does **not** mean the print stopped.
+
+The Panda page sends the job ID, a single-use token and, for cancel, `confirm=stop`
+through the Connect command API. The token binds a request to the driver's
+observation of a particular job and state in this connection. It is not a credential.
+Refresh the page after sending a command to see the next available actions.
+The token expires after two minutes; if the job or connection changes, refresh
+and confirm again. Printer faults revoke the token. If the X1C pauses with
+`07FF-8012` (AMS mapping failure), inspect the printer and use **Stop** on its
+touchscreen to cancel. Do not retry or resume an unresolved mapping fault.
 
 The driver requests a full status report before sending. It needs both a matching
 printer acknowledgement and fresh, same-job telemetry before reporting success.
-For cancel, only a clean `FAILED` report qualifies, not ordinary `FINISH`. This
-is not evidence of how a particular firmware classifies cancelled prints. An
-isolated stock beta.4 host and Chrome exercised all three actions with a simulated
-printer, including explicit cancel confirmation and stale-token rejection.
+For cancel, the job must transition to `FAILED`, not `FINISH`. A clean report or
+one with only `0300-400C` (task canceled) can confirm a matching stop. The code
+alone does not prove which client stopped the job and never enables controls.
+An isolated stock beta.4 host and Chrome exercised all three actions with a
+simulated printer, including explicit cancel confirmation and stale-token rejection.
 
 The printer protocol acts on the current job, not a supplied job ID. Software
 checks cannot make the final check and printer action atomic. Do not operate the

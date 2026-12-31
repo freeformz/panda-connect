@@ -1,5 +1,6 @@
 // Opt-in X1 Carbon print dispatch through Panda's private, same-origin endpoint. This module never uses a core
 // command and never retries a POST: after a successful POST, an absent or contradictory job receipt is uncertain.
+import { controlAlert } from './controls.js';
 const header = { 'Content-Type': 'application/json', Accept: 'application/json' };
 const reviewOperation = {
   id: 'pandaDispatchReview', method: 'post', path: '/api/v1/modules/{namespace}/dispatch/{device}/review', response: 'raw',
@@ -102,7 +103,8 @@ function eligible(host, device, jobs, printer) {
   const state = device?.state;
   return validIdentity(host, device, printer) && validIssues(device) && device.connected === true
     && device.firmware === '01.12.01.00' && Array.isArray(device.actions) && device.actions.includes('operate')
-    && state && typeof state === 'object' && state['/bambu/dispatch_enabled'] === true && states.has(state['/state'])
+    && state && typeof state === 'object' && !controlAlert(state)
+    && state['/bambu/dispatch_enabled'] === true && states.has(state['/state'])
     && cleanJob(device, jobs, state);
 }
 

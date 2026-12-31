@@ -193,7 +193,8 @@ func (s *Session) completeControl(p *pendingControl) bool {
 }
 
 func (s *Session) x1cCompletionMatches(p *pendingControl) bool {
-	if !s.x1cControlsEligible || p == nil || !p.requireFresh || !p.acknowledged || !s.controlFullAt.After(p.started) || s.controlAlerts ||
+	if !s.x1cControlsEligible || p == nil || !p.requireFresh || !p.acknowledged || !s.controlFullAt.After(p.started) ||
+		(s.controlAlerts && !(p.command == "stop" && s.controlCancellation)) ||
 		s.controlJobID != p.jobID || s.controlTask != p.task || s.controlSubtask != p.subtask || s.controlStart != p.start ||
 		!x1cMeaningful(s.controlJobID) ||
 		(!x1cMeaningful(s.controlTask) && !x1cMeaningful(s.controlSubtask) && !x1cMeaningful(s.controlStart)) {
@@ -204,7 +205,7 @@ func (s *Session) x1cCompletionMatches(p *pendingControl) bool {
 
 // A delta may contradict an identity component that is not part of the projected /job/id.
 // Preserve the distinction between an absent field and one explicitly cleared by the printer.
-func (s *Session) x1cRawEvidence(frame []byte, full bool) (string, string, string, string, bool) {
+func (s *Session) x1cRawEvidence(frame []byte, full bool) (string, string, string, string, bool, bool) {
 	var e struct {
 		Print struct {
 			Gcode        string            `json:"gcode_state"`
@@ -216,11 +217,13 @@ func (s *Session) x1cRawEvidence(frame []byte, full bool) (string, string, strin
 			McErr        json.RawMessage   `json:"mc_err"`
 			PrintError   json.RawMessage   `json:"print_error"`
 			McPrintError json.RawMessage   `json:"mc_print_error_code"`
+			ErrCode      json.RawMessage   `json:"err_code"`
+			Errno        json.RawMessage   `json:"errno"`
 			HMS          []json.RawMessage `json:"hms"`
 		} `json:"print"`
 	}
 	if json.Unmarshal(frame, &e) != nil {
-		return "", "", "", "", true
+		return "", "", "", "", true, false
 	}
 	raw := func(v json.RawMessage) string {
 		var str string
@@ -250,8 +253,11 @@ func (s *Session) x1cRawEvidence(frame []byte, full bool) (string, string, strin
 			start = s.controlStart
 		}
 	}
-	alert := len(p.HMS) > 0 || nz(p.Err) || nz(p.ApErr) || nz(p.McErr) || nz(p.PrintError) || nz(p.McPrintError)
-	return p.Gcode, task, subtask, start, alert
+	otherFaults := len(p.HMS) > 0 || nz(p.Err) || nz(p.ApErr) || nz(p.McErr) || nz(p.McPrintError) ||
+		nz(p.ErrCode) || nz(p.Errno)
+	alert := otherFaults || nz(p.PrintError)
+	cancellation := string(p.PrintError) == "50348044" && p.HMS != nil && !otherFaults // 0x0300400C, JSON numeric only.
+	return p.Gcode, task, subtask, start, alert, cancellation
 }
 
 func (s *Session) updateX1CControls(frame []byte, patches []connectorapi.StatePatch,
@@ -264,7 +270,7 @@ func (s *Session) updateX1CControls(frame []byte, patches []connectorapi.StatePa
 		return s.controlPatches(first, first)
 	}
 	oldToken := s.controlToken
-	gcode, task, subtask, start, alert := s.x1cRawEvidence(frame, full)
+	gcode, task, subtask, start, alert, cancellation := s.x1cRawEvidence(frame, full)
 	job, state := x1cPatch(patches, connectorapi.JobIDPath), x1cPatch(patches, "/state")
 	newJob := task != s.controlTask || subtask != s.controlSubtask || start != s.controlStart || ((full || job != "") && job != s.controlJobID)
 	transition := (full || gcode != "") && gcode != s.controlGcode || (full || state != "") && state != s.controlState
@@ -272,7 +278,10 @@ func (s *Session) updateX1CControls(frame []byte, patches []connectorapi.StatePa
 	if p != nil && p.requireFresh && at.After(p.started) {
 		// A contradictory report permanently invalidates this attempt, even if the old job later reappears.
 		unexpected := transition && (gcode != p.expectedGcode || state != p.expectedState)
-		if alert || newJob || unexpected {
+		// Firmware reports a touchscreen cancel as the task-canceled print error. It is still an
+		// alert for preflight and token issuance; only a full, matching stop result may complete it.
+		allowedCancellation := full && cancellation && p.command == "stop" && state == "ERROR" && gcode == "FAILED"
+		if (alert && !allowedCancellation) || newJob || unexpected {
 			p.requireFresh = false
 			select {
 			case p.answer <- connectorapi.Result{FaultCode: connectorapi.CommandUnanswered.Code().String()}:
@@ -303,7 +312,7 @@ func (s *Session) updateX1CControls(frame []byte, patches []connectorapi.StatePa
 		(x1cMeaningful(task) || x1cMeaningful(subtask) || x1cMeaningful(start))
 	s.controlJobID, s.controlTask, s.controlSubtask, s.controlStart = job, task, subtask, start
 	s.controlState, s.controlGcode, s.controlFullAt = state, gcode, at
-	s.controlAlerts = alert
+	s.controlAlerts, s.controlCancellation = alert, cancellation
 	s.controlSafe = strong && !alert && ((state == "PRINTING" && gcode == "RUNNING") || (state == "PAUSED" && gcode == "PAUSE"))
 	if !s.controlSafe {
 		s.controlToken, s.controlTokenAt = "", time.Time{}

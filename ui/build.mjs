@@ -31,7 +31,7 @@ const reader = await readFile(source('reader.js'));
 const upload = await readFile(source('upload.js'));
 const camera = await readFile(source('camera.js'));
 const controls = await readFile(source('controls.js'));
-const dispatch = await readFile(source('dispatch.js'));
+const dispatch = versionImport(await readFile(source('dispatch.js'), 'utf8'), 'controls.js', controls);
 const dispatchView = versionImport(dispatchViewSource, 'dispatch.js', dispatch);
 const page = versionImport(
   versionImport(versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload), 'camera.js', camera),

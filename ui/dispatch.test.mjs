@@ -67,7 +67,7 @@ test('requires every eligibility gate and accepts only the historical FINISHED j
   const informational = setup({ deviceValue: { ...device, issues: [{ reason: 'no_capability_profile', severity: 'info' }] } });
   assert.equal((await readDispatchSnapshot(informational.host, printer)).eligible, true);
   const finished = {
-    ...device, state: { '/bambu/dispatch_enabled': true, '/state': 'FINISHED', '/job/id': 'old',
+    ...device, state: { ...device.state, '/bambu/print_error': null, '/bambu/hms': null, '/state': 'FINISHED', '/job/id': 'old',
       '/job/state': 'FINISHED', '/job/outcome': 'finished' },
   };
   const api = setup({
@@ -75,6 +75,18 @@ test('requires every eligibility gate and accepts only the historical FINISHED j
     jobs: { current: null },
   });
   assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, true);
+});
+
+test('active printer alerts make dispatch ineligible without a post', async () => {
+  for (const state of [
+    { ...device.state, '/bambu/print_error': 1 },
+    { ...device.state, '/bambu/hms': [{ code: 1 }] },
+  ]) {
+    const api = setup({ deviceValue: { ...device, state } });
+    const snapshot = await readDispatchSnapshot(api.host, printer);
+    assert.equal(snapshot.eligible, false);
+    assert.equal(api.calls.filter(call => call.method === 'post').length, 0);
+  }
 });
 
 test('maps HTTP refusal statuses without exposing or retrying and never posts when unsafe', async () => {

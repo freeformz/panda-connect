@@ -70,6 +70,24 @@ function stateText(state, path) {
   return typeof state?.[path] === 'string' ? state[path] : undefined;
 }
 
+const AMS_MAPPING_ERROR = 0x07ff8012;
+const JOB_CANCELED_ERROR = 0x0300400c;
+
+/** Return the operator-facing alert key that makes every print action unsafe. */
+export function controlAlert(state) {
+  // A full report can clear previously active alerts by omitting these fields (projected as null).
+  const printError = state?.['/bambu/print_error'] ?? 0;
+  const hms = state?.['/bambu/hms'] ?? [];
+  if (printError === AMS_MAPPING_ERROR && state['/state'] === 'PAUSED' && state['/bambu/gcode_state'] === 'PAUSE') {
+    return 'controlsAmsMappingFailed';
+  }
+  if (!Array.isArray(hms) || hms.length) return 'controlsAlert';
+  if (printError === JOB_CANCELED_ERROR && state['/state'] === 'ERROR' && state['/bambu/gcode_state'] === 'FAILED') {
+    return 'controlsJobCanceled';
+  }
+  return printError === 0 ? null : 'controlsAlert';
+}
+
 function jobMatches(current, device, jobId, state) {
   if (!current || current.device_id !== device.id || typeof current.id !== 'string' || !current.id
       || current.device_job_id !== jobId || current.state !== state['/state']
@@ -89,11 +107,13 @@ export async function readControls(host, printer, signal) {
     if (!validDevice(host, device, printer)) fail('controlsUnavailable');
     const state = device.state;
     if (!state || typeof state !== 'object' || Array.isArray(state)) fail('controlsUnavailable');
+    const machineState = stateText(state, '/state');
+    const gcodeState = stateText(state, '/bambu/gcode_state');
+    const alert = controlAlert(state);
+    if (alert) return { device, state, current: null, phase: 'alert', alert };
     if (state['/bambu/controls_enabled'] !== true) {
       return { device, state, current: null, phase: 'disabled' };
     }
-    const machineState = stateText(state, '/state');
-    const gcodeState = stateText(state, '/bambu/gcode_state');
     if (!['PRINTING', 'PAUSED'].includes(machineState) || !['RUNNING', 'PAUSE'].includes(gcodeState)) {
       return { device, state, current: null, phase: ['IDLE', 'FINISHED'].includes(machineState) ? 'idle' : 'unsafe' };
     }
@@ -136,7 +156,7 @@ function commandKey() {
 
 export async function sendControl(host, snapshot, action, signal) {
   if (!actions.includes(action) || !snapshot || snapshot.phase !== 'ready'
-      || !snapshot.available?.[action] || !VERBS[action]) {
+      || snapshot.alert || controlAlert(snapshot.state) || !snapshot.available?.[action] || !VERBS[action]) {
     fail('controlsUnavailable');
   }
   const key = commandKey();

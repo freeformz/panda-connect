@@ -2,7 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
 
-  let { host, printer, file, onLock = () => {} } = $props();
+  let { host, printer, file, blocked = false, onLock = () => {}, onStarted = () => {} } = $props();
   const t = (key, params) => host.t(key, params);
   let snapshot = $state.raw(null);
   let review = $state.raw(null);
@@ -15,8 +15,8 @@
   let generation = 0;
   let request;
 
-  const eligible = $derived(snapshot?.eligible === true);
-  const ready = $derived(review && !reviewExpired && clearBed
+  const eligible = $derived(!blocked && snapshot?.eligible === true);
+  const ready = $derived(!blocked && review && !reviewExpired && clearBed
     && used.every(filament => selections[filament.id])
     && new Set(used.map(filament => selections[filament.id])).size === used.length);
   const used = $derived(review?.slice?.filaments ?? []);
@@ -141,6 +141,7 @@
       const result = await startDispatch(host, currentPrinter, currentReview, choices, before, signal);
       if (signal.aborted || current !== generation) return;
       status = 'dispatchStarted';
+      onStarted();
       review = null;
       clearTimeout(expiryTimer);
       expiryTimer = undefined;
@@ -169,6 +170,14 @@
     };
   });
 
+  // A fault can arrive after review or after the initial job receipt. Clearing it must not revive either view.
+  $effect(() => {
+    if (blocked && !busy && (review || status === 'dispatchStarted')) {
+      snapshot = null;
+      untrack(cancel);
+    }
+  });
+
   let loadedKey = '';
   $effect(() => {
     const key = `${printer?.id ?? ''}|${file?.path ?? ''}|${file?.size ?? ''}`;
@@ -179,7 +188,8 @@
 </script>
 
 {#if eligible || review || status === 'dispatchChecking' || status === 'dispatchReviewing' || status === 'dispatchStarting'
-    || status === 'dispatchStarted' || status === 'dispatchMalformed' || status === 'dispatchForbidden' || status === 'dispatchExpired' || status === 'dispatchUnsafe' || status === 'dispatchUncertain'}
+    || status === 'dispatchStarted' || status === 'dispatchMalformed' || status === 'dispatchForbidden'
+    || status === 'dispatchExpired' || status === 'dispatchUnsafe' || status === 'dispatchUncertain'}
   <section class="panel dispatch" data-dispatch aria-label={t('dispatchTitle')}>
     <div class="bar">
       <div>

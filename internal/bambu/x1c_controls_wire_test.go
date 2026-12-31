@@ -176,6 +176,163 @@ func TestX1CWireControlGateAndContract(t *testing.T) {
 	})
 }
 
+func TestX1CWireStopEvidenceSafety(t *testing.T) {
+	t.Run("bare native stop requires arguments and sends no MQTT", func(t *testing.T) {
+		p, wire := x1cControlWire(t, true)
+		var dispatched atomic.Int32
+		p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+			dispatched.Add(1)
+			answerControl(p, c, cmd, "fail")
+		}
+		s := connectX1CControl(t, p, wire, X1CBaseline())
+		if _, err := s.Do(t.Context(), connectorapi.Command{Verb: VerbStopPrint}); !fault.HasCode(err, connectorapi.ArgumentMissing.Code()) {
+			t.Fatalf("bare native stop: %v", err)
+		}
+		if dispatched.Load() != 0 {
+			t.Fatalf("bare native stop dispatched MQTT: %d", dispatched.Load())
+		}
+	})
+
+	t.Run("guarded stop succeeds from clean paused state", func(t *testing.T) {
+		p, wire := x1cControlWire(t, true)
+		p.report = changedX1CReport(t, p.report, map[string]any{"gcode_state": "PAUSE"})
+		var dispatched atomic.Int32
+		p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+			dispatched.Add(1)
+			p.report = changedX1CReport(t, p.report, map[string]any{"gcode_state": "FAILED"})
+			_ = p.sendTo(c, p.report)
+			answerControl(p, c, cmd, "success")
+		}
+		s := connectX1CControl(t, p, wire, X1CBaseline())
+		token, job, _ := controlState(t, s)
+		result, err := s.Do(t.Context(), connectorapi.Command{Verb: VerbStopPrint, Args: x1cStopArgs(job, token)})
+		if err != nil || !result.OK || dispatched.Load() != 1 {
+			t.Fatalf("paused stop: %+v %v dispatches=%d", result, err, dispatched.Load())
+		}
+	})
+
+	t.Run("HMS PAUSE delta revokes prior token and all controls stay blocked", func(t *testing.T) {
+		p, wire := x1cControlWire(t, true)
+		var dispatched atomic.Int32
+		p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+			dispatched.Add(1)
+			answerControl(p, c, cmd, "success")
+		}
+		s := connectX1CControl(t, p, wire, X1CBaseline())
+		token, job, _ := controlState(t, s)
+		// The PAUSE alert observed on X1C reports print_error 0x07ff8012 alongside HMS.
+		p.report = []byte(`{"print":{"command":"push_status","msg":1,"gcode_state":"PAUSE","print_error":134184978,"hms":[{"code":1}]}}`)
+		if _, err := s.Do(t.Context(), connectorapi.Command{Verb: VerbSendStateInfo}); err == nil {
+			t.Fatal("HMS delta unexpectedly satisfied a full refresh")
+		}
+		state := readUntil(t, s.State(), "/bambu/control_token")
+		if string(state["/bambu/control_token"]) != "null" {
+			t.Fatalf("HMS PAUSE delta kept token: %s", state["/bambu/control_token"])
+		}
+		for _, cmd := range []connectorapi.Command{
+			{Verb: VerbStopPrint, Args: x1cStopArgs(job, token)},
+			{Verb: VerbResumePrint, Args: x1cControlArgs(job, token)},
+		} {
+			if result, err := s.Do(t.Context(), cmd); err == nil || result.OK {
+				t.Fatalf("alert allowed %s: %+v %v", cmd.Verb, result, err)
+			}
+		}
+		if dispatched.Load() != 0 {
+			t.Fatalf("alert dispatched controls: %d", dispatched.Load())
+		}
+	})
+
+	t.Run("operator canceled FAILED report does not authorize controls", func(t *testing.T) {
+		p, wire := x1cControlWire(t, true)
+		p.report = changedX1CReport(t, p.report, map[string]any{"gcode_state": "FAILED", "print_error": 50348044})
+		var dispatched atomic.Int32
+		p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+			dispatched.Add(1)
+			answerControl(p, c, cmd, "success")
+		}
+		s := connectX1CControl(t, p, wire, X1CBaseline())
+		token, job, enabled := controlState(t, s)
+		if !enabled || token != "" {
+			t.Fatalf("canceled report exposed controls: enabled=%t token=%q", enabled, token)
+		}
+		for _, cmd := range []connectorapi.Command{
+			{Verb: VerbStopPrint, Args: x1cStopArgs(job, token)},
+			{Verb: VerbResumePrint, Args: x1cControlArgs(job, token)},
+		} {
+			if result, err := s.Do(t.Context(), cmd); err == nil || result.OK {
+				t.Fatalf("canceled report allowed %s: %+v %v", cmd.Verb, result, err)
+			}
+		}
+		if dispatched.Load() != 0 {
+			t.Fatalf("canceled report dispatched controls: %d", dispatched.Load())
+		}
+	})
+
+	t.Run("confirmed stop may settle on the numeric cancellation evidence", func(t *testing.T) {
+		p, wire := x1cControlWire(t, true)
+		var dispatched atomic.Int32
+		p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+			dispatched.Add(1)
+			p.report = changedX1CReport(t, p.report, map[string]any{"gcode_state": "FAILED", "print_error": 50348044})
+			_ = p.sendTo(c, p.report)
+			answerControl(p, c, cmd, "success")
+		}
+		s := connectX1CControl(t, p, wire, X1CBaseline())
+		token, job, _ := controlState(t, s)
+		result, err := s.Do(t.Context(), connectorapi.Command{Verb: VerbStopPrint, Args: x1cStopArgs(job, token)})
+		if err != nil || !result.OK || dispatched.Load() != 1 {
+			t.Fatalf("confirmed canceled stop: %+v %v dispatches=%d", result, err, dispatched.Load())
+		}
+	})
+
+	t.Run("cancellation evidence cannot rescue another failure", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			extra      map[string]any
+			wrongState bool
+			ack        bool
+		}{
+			{name: "err", extra: map[string]any{"err": 1}, ack: true},
+			{name: "HMS alert", extra: map[string]any{"hms": []any{map[string]any{"code": 1}}}, ack: true},
+			{name: "HMS unknown", extra: map[string]any{"hms": nil}, ack: true},
+			{name: "string", extra: map[string]any{"print_error": "50348044"}, ack: true},
+			{name: "err_code", extra: map[string]any{"err_code": 1}, ack: true},
+			{name: "errno", extra: map[string]any{"errno": 1}, ack: true},
+			{name: "wrong state first", wrongState: true, ack: true},
+			{name: "job mismatch", extra: map[string]any{"task_id": "3003"}, ack: true},
+			{name: "missing ACK", ack: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, wire := x1cControlWire(t, true)
+				var dispatched atomic.Int32
+				p.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+					dispatched.Add(1)
+					if tc.wrongState {
+						p.report = changedX1CReport(t, p.report, map[string]any{"gcode_state": "RUNNING", "print_error": 50348044})
+						_ = p.sendTo(c, p.report)
+					}
+					failed := map[string]any{"gcode_state": "FAILED", "print_error": 50348044}
+					for key, value := range tc.extra {
+						failed[key] = value
+					}
+					p.report = changedX1CReport(t, p.report, failed)
+					_ = p.sendTo(c, p.report)
+					if tc.ack {
+						answerControl(p, c, cmd, "success")
+					}
+				}
+				s := connectX1CControl(t, p, wire, X1CBaseline())
+				token, job, _ := controlState(t, s)
+				result, err := s.Do(t.Context(), connectorapi.Command{Verb: VerbStopPrint, Args: x1cStopArgs(job, token)})
+				if err == nil || result.OK || dispatched.Load() != 1 {
+					t.Fatalf("unsafe canceled stop: %+v %v dispatches=%d", result, err, dispatched.Load())
+				}
+			})
+		}
+	})
+}
+
 func TestX1CWireControlHappyPathsAndReplay(t *testing.T) {
 	t.Run("resume", func(t *testing.T) {
 		p, wire := x1cControlWire(t, true)

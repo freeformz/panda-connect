@@ -60,6 +60,7 @@ type Session struct {
 	controlGcode        string
 	controlSafe         bool
 	controlAlerts       bool
+	controlCancellation bool
 	controlFullAt       time.Time
 	inventoryRevision   uint64
 	values              map[string]string

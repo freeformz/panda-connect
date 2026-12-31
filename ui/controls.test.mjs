@@ -8,6 +8,7 @@ const printer = { id, name: 'Bench', connected: true, firmware: '0' };
 const baseState = {
   '/state': 'PRINTING', '/bambu/gcode_state': 'RUNNING', '/job/id': 'task:42',
   '/bambu/controls_enabled': true, '/bambu/control_token': '0123456789abcdef0123456789abcdef',
+  '/bambu/print_error': 0, '/bambu/hms': [],
 };
 const current = { device_id: id, device_job_id: 'task:42', id: '0199e3a4-5bb5-7aac-8a2c-9c3982e6373f',
   display_name: 'Benchy', state: 'PRINTING', path: '/usb/benchy.gcode', progress: 37 };
@@ -60,6 +61,54 @@ test('does not offer actions for idle, unknown, disabled, offline, or missing ri
       await rejects(readControls(api.host, printer, api.signal), 'controlsUnavailable');
     }
   }
+});
+
+test('null or absent full-report alert fields do not mask a fresh control token', async () => {
+  for (const clear of [null, undefined]) {
+    const api = setup({ device: { state: { ...baseState, '/bambu/print_error': clear, '/bambu/hms': clear } } });
+    assert.equal((await readControls(api.host, printer, api.signal)).phase, 'ready');
+  }
+});
+
+test('blocks the paused AMS mapping fault with its native numeric state and HMS details', async () => {
+  const api = setup({ device: { state: { ...baseState, '/state': 'PAUSED', '/bambu/gcode_state': 'PAUSE',
+    '/bambu/print_error': 0x07ff8012, '/bambu/hms': [{ attr: 1, code: 2 }] } } });
+  const snapshot = await readControls(api.host, printer, api.signal);
+  assert.equal(snapshot.phase, 'alert');
+  assert.equal(snapshot.alert, 'controlsAmsMappingFailed');
+  assert.equal(api.calls.some(([method]) => method === 'getDeviceJobs'), false);
+});
+
+test('describes a canceled job and blocks all controls', async () => {
+  const api = setup({ device: { state: { ...baseState, '/state': 'ERROR', '/bambu/gcode_state': 'FAILED',
+    '/bambu/print_error': 0x0300400c, '/bambu/hms': [] } } });
+  const snapshot = await readControls(api.host, printer, api.signal);
+  assert.equal(snapshot.phase, 'alert');
+  assert.equal(snapshot.alert, 'controlsJobCanceled');
+});
+
+test('blocks all controls for a general print error, HMS alert, or malformed alert state', async () => {
+  for (const state of [
+    { ...baseState, '/bambu/print_error': 1 },
+    { ...baseState, '/bambu/hms': [{ code: 1 }] },
+    { ...baseState, '/bambu/print_error': '1' },
+    { ...baseState, '/bambu/hms': '{}' },
+  ]) {
+    const api = setup({ device: { state } });
+    const snapshot = await readControls(api.host, printer, api.signal);
+    assert.equal(snapshot.phase, 'alert');
+    assert.equal(snapshot.alert, 'controlsAlert');
+    assert.equal(snapshot.available, undefined);
+  }
+});
+
+test('does not send an injected ready snapshot whose state now has an alert', async () => {
+  const api = setup();
+  const snapshot = await readControls(api.host, printer, api.signal);
+  const stale = { ...snapshot, state: { ...snapshot.state, '/bambu/print_error': 1 },
+    token: 'deadbeefdeadbeefdeadbeefdeadbeef' };
+  await rejects(sendControl(api.host, stale, 'pause', api.signal), 'controlsUnavailable');
+  assert.equal(api.calls.some(([method]) => method === 'sendDeviceCommand'), false);
 });
 
 test('pause and stop use exact namespaced verbs and arguments, with stop confirmation', async () => {

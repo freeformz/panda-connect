@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
   import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
-  import { readControls, sendControl } from './controls.js';
+  import { controlAlert, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
   import Dispatch from './dispatch-view.js';
 
@@ -62,7 +62,19 @@
   let dispatchBusy = $state(false);
   const canChooseUpload = $derived(uploadInspection?.writable && printer && !uploading && !controlBusy && !dispatchBusy
     && !refreshing && !controlAction && uploadStatus !== 'uploadConfirm');
-  const controlsReady = $derived(controlsSnapshot?.phase === 'ready');
+  // The host's fleet can revoke a stale view (e.g. a pause after job acceptance), never authorize a command.
+  const fleetAlert = $derived.by(() => {
+    const live = printer && host.fleet?.device?.(printer.id);
+    return live?.connected && live.id === printer.id && live.state ? controlAlert(live.state) : null;
+  });
+  const controlsReady = $derived(!fleetAlert && controlsSnapshot?.phase === 'ready');
+  $effect(() => {
+    if (fleetAlert && !controlBusy && controlsSnapshot?.phase === 'ready') {
+      controlsSnapshot = null;
+      controlsStatus = fleetAlert;
+      cancelControl();
+    }
+  });
   const controlsActionReady = $derived(controlsReady && !controlBusy && !dispatchBusy && !uploading && !refreshing);
   const knownControlErrors = ['controlsTimeout', 'controlsUnavailable', 'controlsDisabled'];
 
@@ -297,10 +309,10 @@
       if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
       controlRequest = undefined;
       controlsSnapshot = snapshot;
-      controlsStatus = snapshot.phase === 'idle' ? 'controlsIdle'
+      controlsStatus = snapshot.alert ?? (snapshot.phase === 'idle' ? 'controlsIdle'
         : snapshot.phase === 'ready' ? ''
         : ['unsafe', 'noRights', 'notReady'].includes(snapshot.phase) ? 'controlsNotReady'
-        : snapshot.phase === 'disabled' ? 'controlsDisabled' : 'controlsUnavailable';
+        : snapshot.phase === 'disabled' ? 'controlsDisabled' : 'controlsUnavailable');
     } catch (error) {
       if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
       controlRequest = undefined;
@@ -333,6 +345,13 @@
     try {
       // The confirmation is tied to this snapshot, but the command always uses one fresh GET immediately before it.
       const fresh = await readControls(host, printer, signal);
+      if (fresh.alert || fleetAlert) {
+        controlsSnapshot = null;
+        controlsStatus = fresh.alert ?? fleetAlert;
+        controlAction = '';
+        controlStopConfirmation = '';
+        return;
+      }
       const sameJob = fresh.phase === 'ready' && displayed.device.id === fresh.device.id
         && displayed.device.capability_epoch === fresh.device.capability_epoch
         && displayed.jobId === fresh.jobId && displayed.token === fresh.token
@@ -491,11 +510,7 @@
     </div>
   </header>
 
-  {#if controlsReady || controlsStatus === 'controlsIdle' || controlsStatus === 'controlsNotReady'
-      || controlsStatus === 'controlsDisabled' || controlsStatus === 'controlsUnavailable'
-      || controlsStatus === 'controlSent' || controlsStatus === 'controlsChanged' || controlsStatus === 'controlsRefused'
-      || controlsStatus === 'controlsUncertain'
-      || controlsStatus === 'controlsTimeout'}
+  {#if fleetAlert || controlsReady || (controlsStatus && controlsStatus !== 'loadingControls')}
     <section class="panel controls-panel" aria-label={t('printControlsTitle')}>
       <div class="bar">
         <div>
@@ -516,11 +531,10 @@
           </div>
         {/if}
       </div>
-      {#if controlsStatus === 'controlsIdle'}
-        <p class="control-status" role="status">{t('controlsIdle')}</p>
-      {:else if controlsStatus === 'controlSent'}
-        <p class="control-status" role="status">{t('controlSent')}</p>
-      {:else if controlsStatus && !controlsReady}
+      {#if fleetAlert}
+        <p class="control-status" role="alert">{t(fleetAlert)}</p>
+      {/if}
+      {#if controlsStatus && controlsStatus !== 'loadingControls' && (!fleetAlert || controlsStatus === 'controlsUncertain')}
         <p class="control-status" role="status">{t(controlsStatus)}</p>
       {/if}
       {#if controlAction && controlsActionReady}
@@ -544,7 +558,8 @@
   {/if}
 
   {#if printer && selected && !uploading && !controlBusy && !controlAction && !refreshing}
-    <Dispatch host={host} printer={printer} file={selected} onLock={(locked) => (dispatchBusy = locked)} />
+    <Dispatch {host} {printer} file={selected} blocked={!!fleetAlert || !!controlsSnapshot?.alert}
+      onLock={(locked) => (dispatchBusy = locked)} onStarted={() => loadControls(printer)} />
   {/if}
 
   {#if camera}
