@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { uploadSlice } from './upload.js';
+import { uploadSlice, validFile } from './upload.js';
 
 const printer = { id: 'printer-1' };
 const file = { name: 'widget.gcode.3mf', size: 12 };
@@ -41,6 +41,13 @@ function makeHost(overrides = {}) {
 }
 
 const inspect = async () => ({ writable: true, files: [] });
+
+test('picker validation uses the same extension and size rules as upload', () => {
+  assert.equal(validFile({ name: 'widget.gcode.3mf', size: 12 }), true);
+  assert.equal(validFile({ name: 'widget.3mf', size: 12 }), false);
+  assert.equal(validFile({ name: 'widget.gcode.3mf', size: (16 << 20) + 1 }), false);
+  assert.equal(validFile({ name: 'widget.gcode.3mf', size: 0 }), false);
+});
 
 test('stages once, sends once, and confirms the exact settled transfer', async () => {
   const { host, calls } = makeHost();

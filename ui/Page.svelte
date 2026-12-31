@@ -3,7 +3,7 @@
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
   import { inspect, listPrinters, loadPreview } from './reader.js';
   import { readControls, sendControl } from './controls.js';
-  import { uploadSlice } from './upload.js';
+  import { uploadSlice, validFile } from './upload.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -38,6 +38,7 @@
   let uploadTotal = $state(0);
   let uploadRequest;
   let uploadCancelling = $state(false);
+  let uploadDragging = $state(false);
   let uploadGeneration = 0;
   const uploading = $derived(uploadStatus === 'uploading' || uploadStatus === 'uploadVerifying' || uploadCancelling);
 
@@ -60,6 +61,8 @@
   let controlGeneration = 0;
   let controlBusy = $state(false);
   let dispatchBusy = $state(false);
+  const canChooseUpload = $derived(uploadInspection?.writable && printer && !uploading && !controlBusy && !dispatchBusy
+    && !refreshing && !controlAction && uploadStatus !== 'uploadConfirm');
   const controlsReady = $derived(controlsSnapshot?.phase === 'ready');
   const controlsActionReady = $derived(controlsReady && !controlBusy && !dispatchBusy && !uploading && !refreshing);
   const knownControlErrors = ['controlsTimeout', 'controlsUnavailable', 'controlsDisabled'];
@@ -100,6 +103,7 @@
 
   function clearUpload() {
     uploadGeneration++;
+    uploadDragging = false;
     uploadRequest?.abort();
     uploadRequest = undefined;
     uploadCancelling = false;
@@ -126,15 +130,44 @@
     uploadRequest.abort();
   }
 
-  function chooseUpload(event) {
-    const [file] = event.currentTarget.files ?? [];
-    event.currentTarget.value = '';
-    if (!file || !uploadInspection?.writable || !printer || uploading || controlBusy || dispatchBusy || refreshing || controlAction) return;
-    uploadFile = file;
-    uploadStatus = 'uploadConfirm';
+  function chooseUploadFile(files) {
+    if (!canChooseUpload || host.signal.aborted) return;
+    const file = files?.[0];
+    uploadFile = null;
     uploadPhase = '';
     uploadSent = 0;
+    uploadTotal = 0;
+    if (files?.length !== 1) {
+      uploadStatus = 'uploadSingle';
+      return;
+    }
+    if (!validFile(file)) {
+      uploadStatus = 'uploadInvalid';
+      return;
+    }
+    uploadFile = file;
+    uploadStatus = 'uploadConfirm';
     uploadTotal = file.size;
+  }
+
+  function chooseUpload(event) {
+    const input = event.currentTarget;
+    if (input.files?.length) chooseUploadFile(input.files);
+    input.value = '';
+  }
+
+  function dragUpload(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.type === 'dragleave' || event.type === 'drop') {
+      uploadDragging = false;
+      if (event.type === 'drop' && event.dataTransfer?.types.includes('Files')) chooseUploadFile(event.dataTransfer.files);
+      return;
+    }
+    const transfer = event.dataTransfer;
+    if (!transfer) return;
+    uploadDragging = canChooseUpload && transfer.types.includes('Files');
+    transfer.dropEffect = uploadDragging ? 'copy' : 'none';
   }
 
   async function upload() {
@@ -539,17 +572,19 @@
   {/if}
 
   {#if uploadInspection?.writable || uploadStatus}
-    <section class="panel upload" aria-label={t('uploadTitle')}>
+    <section class="panel upload" aria-label={t('uploadTitle')} ondragenter={dragUpload} ondragover={dragUpload}
+      ondragleave={dragUpload} ondrop={dragUpload}>
       <div class="upload-head">
         <div>
           <h2>{t('uploadTitle')}</h2>
           <p>{t('uploadStockPicker')}</p>
           <p>{t('uploadLimit')}</p>
         </div>
-        {#if uploadInspection?.writable && !uploading && !controlBusy && !dispatchBusy && !controlAction && uploadStatus !== 'uploadConfirm'}
-          <label class="picker">
-            <input type="file" accept=".3mf" onchange={chooseUpload} />
-            {t('uploadChoose')}
+        {#if canChooseUpload}
+          <label class:dragging={uploadDragging} class="dropzone">
+            <input type="file" accept=".3mf" aria-label={t('uploadChoose')} onchange={chooseUpload} />
+            <strong>{t('uploadChoose')}</strong>
+            <span>{t('uploadDrop')}</span>
           </label>
         {/if}
       </div>
@@ -741,11 +776,14 @@
   .upload-head, .upload-actions, .upload-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
   .upload-head { justify-content: space-between; }
   .upload-head p, .upload-result { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
-  .picker { box-sizing: border-box; min-height: 2.65rem; display: inline-flex; align-items: center; justify-content: center;
-    font: inherit; font-weight: 600; color: inherit; background: var(--card, Canvas); border: 1px solid var(--input, #888);
-    border-radius: .5rem; padding: .45rem .7rem; cursor: pointer; }
-  .picker input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-  .picker:has(:focus-visible) { outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px; }
+  .dropzone { box-sizing: border-box; position: relative; width: min(100%, 22rem); min-width: 0; min-height: 5.5rem; display: grid;
+    place-items: center; align-content: center; gap: .25rem; text-align: center; font: inherit; color: inherit;
+    background: var(--card, Canvas); border: 2px dashed var(--input, #888); border-radius: .6rem; padding: .7rem 1rem; cursor: pointer; }
+  .dropzone span, .dropzone strong { pointer-events: none; }
+  .dropzone span { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .dropzone input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .dropzone:has(:focus-visible), .dropzone.dragging { outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px; }
+  .dropzone.dragging { background: var(--accent, #8882); }
   .upload-confirm, .upload-progress { margin-top: .8rem; }
   .upload-confirm p { overflow-wrap: anywhere; }
   .upload-progress { justify-content: flex-start; }
@@ -780,6 +818,6 @@
     .camera, .controls-panel { padding: .5rem .75rem; }
     .upload { padding: .75rem; }
     .upload-head { align-items: stretch; }
-    .picker { width: 100%; }
+    .dropzone { width: 100%; }
   }
 </style>

@@ -75,7 +75,7 @@ function validName(name) {
     ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`)]).has(reserved);
 }
 
-function validFile(file) {
+export function validFile(file) {
   return file !== null && (typeof file === 'object' || typeof file === 'function')
     && validName(file.name) && Number.isSafeInteger(file.size) && file.size > 0 && file.size <= MAX_BYTES;
 }

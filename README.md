@@ -368,7 +368,9 @@ starting or queuing a print. Use the Panda Connect page: beta.4’s **Now** and
    the baseline even when uploads are disabled.
 2. Sign in with printer `operate` access and access to read and write a compatible
    Connect storage. The page requires one unambiguous writable staging storage
-   accepting `.3mf`. Choose a sliced `.gcode.3mf` of at most 16 MiB. Use a new
+   accepting `.3mf`. Choose one sliced `.gcode.3mf` of at most 16 MiB. Since
+   `0.7.1`, you can also drop it onto Panda’s **Upload to SD card** panel if
+   the browser does not open a chooser. Neither action starts a transfer. Use a new
    ASCII name of at most 128 bytes including the lowercase suffix. Do not let
    another client write to the card during the transfer.
 3. Check the filename and printer, then choose **Upload**. The page uses the
@@ -577,7 +579,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.0`, license
+- **Module identity:** short name `panda-connect`, version `0.7.1`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -651,7 +653,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.1.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 
