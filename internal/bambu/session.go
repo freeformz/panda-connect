@@ -59,8 +59,9 @@ type Session struct {
 	life                context.Context
 	cancelLife          context.CancelFunc
 	approvals           map[string]PrintApproval
-	// jobPath, when set, selects the job path mapping for the identified firmware. run reads it once.
-	jobPath func(connectorapi.FirmwareLabel) func(string) (string, bool)
+	// run selects storage telemetry once after identification, before signaling initialState to Connect.
+	x1cTelemetry func(connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia)
+	x1cMedia     *x1cMedia
 }
 
 var (
@@ -223,8 +224,8 @@ func (s *Session) run() {
 					parse = (&telemetry.H3C{}).Parse
 				} else {
 					options := model.monitor
-					if s.jobPath != nil {
-						options.JobPath = s.jobPath(answer.identity.Firmware)
+					if s.x1cTelemetry != nil && model.product == X1CProductName {
+						options.JobPath, s.x1cMedia = s.x1cTelemetry(answer.identity.Firmware)
 					}
 					parse = telemetry.NewStandard(options).Parse
 				}
@@ -248,6 +249,9 @@ func (s *Session) run() {
 			}
 			if model.controls || model.dispatch {
 				s.observeControl(patches, received.at)
+			}
+			if s.x1cMedia != nil {
+				s.x1cMedia.observe(frame, full, received.at.Add(s.staleAfter))
 			}
 			stale.Reset(s.staleAfter)
 			if full {

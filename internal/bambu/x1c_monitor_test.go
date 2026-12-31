@@ -90,6 +90,20 @@ func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 	}
 }
 
+func TestParseNativeCamera(t *testing.T) {
+	valid := "x1c:0f8b6e2a-4c1d-4e7a-9b3f-2a5d8c6e1f40"
+	got, err := ParseNativeCamera(valid)
+	if err != nil || got.Name != "x1c" || got.Device != "0f8b6e2a-4c1d-4e7a-9b3f-2a5d8c6e1f40" {
+		t.Fatalf("ParseNativeCamera(%q) = %+v, %v", valid, got, err)
+	}
+	for _, value := range []string{"x1c", "X1C:" + got.Device, "x1c:" + strings.ToUpper(got.Device), "x_1c:" + got.Device,
+		"x1c:0f8b6e2a-4c1d-5e7a-9b3f-2a5d8c6e1f40", "x1c:" + got.Device + ":extra"} {
+		if _, err := ParseNativeCamera(value); !fault.HasCode(err, InvalidConfig.Code()) {
+			t.Fatalf("ParseNativeCamera accepted %q: %v", value, err)
+		}
+	}
+}
+
 func TestX1CMonitorConfig(t *testing.T) {
 	for _, raw := range []string{
 		`{"timeout":"bad"}`,
@@ -97,6 +111,8 @@ func TestX1CMonitorConfig(t *testing.T) {
 		`{"stale_after":"-1s"}`,
 		`{"timeout":12}`,
 		`{"unknown":true}`,
+		`{"native_camera":"x1c"}`,
+		`{"native_camera":"X1C:0f8b6e2a-4c1d-4e7a-9b3f-2a5d8c6e1f40"}`,
 		`{"timeout":"1s"}{}`,
 		`[]`,
 	} {
@@ -104,13 +120,18 @@ func TestX1CMonitorConfig(t *testing.T) {
 			t.Fatalf("accepted %s: %v", raw, err)
 		}
 	}
-	for _, raw := range []string{``, `null`, `{}`, `{"timeout":"1s","stale_after":"3s"}`} {
+	for _, raw := range []string{``, `null`, `{}`, `{"timeout":"1s","stale_after":"3s"}`, `{"live_camera":true,"native_camera":"x1c:0f8b6e2a-4c1d-4e7a-9b3f-2a5d8c6e1f40"}`} {
 		d, err := NewX1C(connectorapi.Spec{Config: json.RawMessage(raw)})
 		if err != nil {
 			t.Fatalf("rejected %s: %v", raw, err)
 		}
 		if caps := d.(connectorapi.Outbound).Baseline(); !reflect.DeepEqual(caps, X1CBaseline()) {
 			t.Fatalf("unexpected baseline for %s: %v", raw, caps)
+		}
+		if monitor, ok := d.(*X1CMonitor); ok && strings.Contains(raw, "native_camera") {
+			if config, active := monitor.NativeCamera(); !active || config.Name != "x1c" {
+				t.Fatalf("native camera = %+v active=%t", config, active)
+			}
 		}
 	}
 }

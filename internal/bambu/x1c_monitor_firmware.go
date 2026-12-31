@@ -4,8 +4,7 @@ package bambu
 const x1cFTPSPort = "990"
 
 // x1cVerifiedStorageRoots maps each exact ota.sw_ver approved by a live read-only probe to the card root it may
-// expose. It stays empty until such a probe is approved: no X1C firmware is verified for storage, so no production
-// session offers files.
+// expose. The reader filters the root to regular .gcode.3mf files only.
 func x1cVerifiedStorageRoots() map[string]string {
-	return map[string]string{}
+	return map[string]string{"01.12.01.00": "/"}
 }

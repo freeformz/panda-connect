@@ -18,12 +18,12 @@ connection, the Bambu Connect app, or a local Prusa Connect checkout. The
 | --- | --- |
 | H3C (`01.01.03.00`) | Live monitoring, PrintTool and AMS 3H inventory, FTPS browsing, and H.264 video over WebRTC. The live API returned control descriptors and rejected invalid inputs. Valid controls, uploads, and print starts have only been tested with a printer fake. |
 | A1 mini (`01.07.02.00`) and P2S (`01.02.00.00`) | Read-only monitoring tested with fakes. The firmware versions come from fixtures. |
-| X1 Carbon (`01.12.01.00`) | Live read-only monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. [Storage and previews](#x1-carbon-storage-and-previews) verified with a standalone read-only probe; module access remains disabled. |
+| X1 Carbon (`01.12.01.00`) | Live read-only monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. Opt-in [root browsing and file previews](#x1-carbon-storage-and-previews) since `0.1.2`; `0.1.3` handles missing cards. `0.2.0` adds the Panda Connect browser; `0.3.0` adds an [on-demand camera](#x1-carbon-live-camera); `0.4.0` integrates it with **Cameras** and **Now** in the same driver package. Both storage and camera are off by default. |
 | A1, A2L, P1P, P1S, X1, X1E, X2D, H2S, H2D, H2D Pro, H2C | Read-only profiles with synthetic handshake coverage. Monitoring is unverified. |
 
-Read-only profiles report printer state, nozzle and bed readings, and error
-codes when available. They expose only status refresh. Controls, inventory,
-files, print dispatch, and video are H3C-only.
+In the in-process driver, read-only profiles report printer state, nozzle and
+bed readings, and error codes when available. They expose only status refresh.
+Controls, inventory, files, print dispatch, and video are H3C-only there.
 
 On the H3C you can also see nozzle diameter, chamber readings, job progress and
 remaining time, layer counts, and HMS errors. The driver reports a nominal build
@@ -211,13 +211,13 @@ go run ./cmd/panda-connect-probe \
 ## Out-of-process X1C monitor module (Prusa Connect v0.1.0-beta.4)
 
 `cmd/panda-connect-module` packages a read-only Bambu Lab X1 Carbon monitor as
-an external `kind: driver` module over `sdk/driverwire` (`driverwire.Run`) for
+an external `kind: driver` module over `sdk/driverwire` and `sdk/routesapi` for
 stock Prusa Connect `v0.1.0-beta.4` (`go 1.27.5`, SDK `v0.1.0-beta.4`). It is
 separate from the in-process H3C-capable driver and custom `server/` build.
 
 ### X1 Carbon status
 
-**Monitoring only.** The Linux ARM64 module runs on stock Prusa Connect Local
+**Live monitoring.** The Linux ARM64 module runs on stock Prusa Connect Local
 `0.1.0-beta.4`. The X1 Carbon used for live testing ran firmware `01.12.01.00`
 in **LAN-only mode** with two AMS units. Live checks confirmed all eight AMS
 slots, nozzle, bed and chamber temperatures, print progress
@@ -230,22 +230,24 @@ disconnect while paused and server restarts during printing and after completion
 The repository includes reduced synthetic fixtures for the driver replay tests,
 not raw captures or a stock server installation.
 
-Status refresh is the only command. No session of the shipped module can browse
-printer storage or fetch thumbnails ([see below](#x1-carbon-storage-and-previews)),
-and it has no uploads, camera feeds, print controls or filament usage counters.
-AMS material readings are not spool assignments. Stock beta.4 uses the module's
-baseline directly, so the UI can report that no capability profile matched
-even while monitoring works.
+Status refresh is the only command. The module has no uploads, print controls
+or filament usage counters. AMS material readings are not spool
+assignments. Stock beta.4 uses the module's baseline directly, so the UI can
+report that no capability profile matched even while monitoring works.
 
 ### X1 Carbon storage and previews
 
-**No X1C firmware is approved for storage.** The module setting `read_only_storage` defaults to `false`.
-Even `true` leaves the shipped module monitoring-only, because its table of verified firmware is empty.
-Before storage can be enabled, verify an exact firmware and card root. A session gets the two storage reads
-(`send_info` and `send_file_info`) only with the setting on, a matching X1C identity on that firmware, an
-approved leaf fingerprint (CA-only monitoring isn't enough) and a connect profile granting both. An MQTT job
-path prefix needs separate verification. Never infer it from a display name or the latest file. Tests inject
-synthetic firmware mappings; they are not endpoint options.
+**Off by default.** Module `0.1.1` is monitoring-only: its storage firmware table is empty.
+Starting with `0.1.2`, set the module option `read_only_storage` to `true` and reconnect to opt in.
+Both reads (`send_info` and `send_file_info`) require a matching X1 Carbon identity on exactly
+`01.12.01.00`, an approved leaf fingerprint and a connect profile granting both reads. CA-only endpoints
+and every other firmware remain monitoring-only.
+
+The `sdcard` mount exposes only regular, non-hidden `.gcode.3mf` files directly under `/` (case-insensitive
+suffix). No subdirectories, including `cache`, or other files are accessible, even by direct path. A request
+for `sdcard/model.gcode.3mf`, for example, must match the exact spelling of one unambiguous root entry in a
+fresh `LIST /`. The reader rejects links, special files, unsafe names and case collisions. Discovery and
+directory browsing never issue `RETR`. No writes or print actions are available.
 
 **Stock beta.4 advertising limitation.** The module manifest and dialect declare both reads so that an
 eligible session can be granted them. Stock Prusa Connect `0.1.0-beta.4` applies a module's whole declared
@@ -253,25 +255,85 @@ baseline to every session instead of the narrower per-printer set, so its API ad
 `send_file_info` for every X1 Carbon, including with storage off. The driver still enforces eligibility: an
 ineligible session has no file interface, its storage requests are refused with `CAPABILITY_NOT_SUPPORTED`
 and no FTPS connection is made. This is tracked in
-[prusa3d/prusa-connect#247](https://github.com/prusa3d/prusa-connect/issues/247) and does not block a release.
+[prusa3d/prusa-connect#247](https://github.com/prusa3d/prusa-connect/issues/247).
 
 **Live probe on `01.12.01.00` (LAN-only).** The standalone probe verified the pinned certificate, TLS 1.2,
-protected passive data transfers with EPSV and session resumption, a root listing, and retrieval of a 65,091-byte
+`PROT P`, EPSV and TLS session resumption, `LIST /`, and a bounded `RETR` of one 65,091-byte root
 `.gcode.3mf` slice. It validated a 512 × 512 `Metadata/plate_1.png` in memory. This verifies access to one
 file, not permission to expose the entire root. The finished job reported an internal plate G-code path,
 not an archive path. A matching plate number alone cannot identify the job's archive.
 
 The reader opens implicit FTPS on the MQTT host's port 990 only on demand. It requires the approved
 certificate before login, private passive data connections to the control peer and TLS session resumption.
-It checks exact parent listings under the verified root. A connection or login failure is not an empty card.
-The no-card response still needs hardware verification; the reader does not infer it from an FTP error.
-Directory browsing never downloads files. Limits per operation: 10 seconds, eight path segments below
-`sdcard`, 1,000 entries and 256 KiB per listing, 768 KiB serialized reply including base64.
+Each operation has a 10-second deadline. Listings are limited to 1,000 entries and 256 KiB before filtering,
+and serialized replies to 768 KiB including base64.
 
-For a single `.gcode.3mf` request, the reader can inspect up to 16 MiB in memory for an unambiguous
-`Metadata/plate_N.png` (512 KiB, one megapixel, 2,048 pixels per side). It skips ambiguous multi-plate
-previews and never extracts files to disk. Jobs can request a thumbnail by path. The beta.4 Files view
-filters by printable extension and skips `.gcode.3mf`; preview support does not make these files printable.
+**Card detection (`0.1.3`).** On `01.12.01.00`, a fresh boolean `print.sdcard: false` hides the mount,
+blocks FTPS and interrupts pending reads. An explicit `true` allows probing again; it does not guarantee
+that storage is readable. A delta without the field does not renew or clear the last report. If a negative
+report expires after `stale_after`, storage is unavailable until a status refresh or another card report.
+An unknown value (including a full report without the field) falls back to FTPS. A successful empty
+listing can still yield an empty mount; neither an empty listing nor an FTPS error proves absence.
+
+A single-file request may retrieve up to 16 MiB of archive data in memory, checking the listed and actual
+sizes. Only an unambiguous `Metadata/plate_N.png` is returned as a preview (512 KiB, one megapixel, 2,048
+pixels per side). Invalid, missing, oversized or ambiguous pictures leave the file metadata without a preview.
+Nothing is extracted to disk. **File previews are not job thumbnails.** No MQTT job-to-archive mapping is
+verified, so storage sessions publish no job path. The beta.4 printer file list shows `.gcode.3mf` files as
+**Model only**. Panda Connect adds a separate browser; it does not change which files Connect considers
+printable. The stock Modified column comes from the card's FTPS `LIST` timestamp, interpreted as UTC and
+formatted in the browser's time zone. It is not a trustworthy upload or job timestamp.
+
+#### Panda Connect browser (`0.2.0`)
+
+Install the single driver archive, then open **Panda Connect** in Connect Local's navigation. The page
+is served by the stock host at `/m/com.github.aux.skaronator.panda-connect/files`. There is no second
+extension, separate web server, pairing, or browser connection to the printer. The page uses the signed-in
+user's Connect session. The host requires `operate` on the selected printer to browse files or request a
+preview, even for a read-only driver. The module does not request that permission for itself.
+
+Select a connected X1 Carbon, then search or sort the root slices. **Refresh** requests a new listing.
+Selecting a row does not read the archive. **Preview** rechecks the selection against a fresh listing and
+requests just that picture. The browser checks the response ETag against the size and modification time.
+Connect may cache thumbnails on disk and cannot distinguish a replacement with the same path, size and
+modification time (including an unknown time). A listing and a retrieval are separate operations. No upload,
+deletion, queue or print action is registered.
+
+**Verification.** The packaged `0.1.2` module passed isolated stock beta.4 API checks with fake MQTT and
+FTPS peers, including a file preview, hidden-path refusals and zero writes. Disabled and unsupported
+sessions made no FTPS connections. During a live upgrade from `0.1.1` to `0.1.2` with storage disabled,
+Connect retained the same active job across a restart.
+
+**Live module acceptance (2026-12-30).** After a successful print with heaters off and no alerts, the
+packaged Linux ARM64 `0.1.2` driver ran in an isolated beta.4 SDK session against the pinned X1 Carbon.
+Discovery returned one read-only mount. The root listing contained 19 eligible slices, no folders or
+inline previews. A fresh session with storage disabled exposed no filesystem. In a separate opt-in session,
+the client rechecked the approved path and size against a fresh listing, requested only that 65,091-byte
+slice and decoded its 512 × 512 PNG preview in memory. The production monitor remained connected with
+storage off. Do not enable job mapping on the strength of a filename or plate number alone.
+
+**Supervised card removal and recovery (`01.12.01.00`).** The operator removed and reinstalled the card.
+After each restart, the idle printer supplied a fresh full MQTT report. Without the card,
+`sdcard` was `false` and `LIST /` succeeded with zero bytes. With the card reinstalled, `sdcard` was `true`
+and `LIST /` returned 24 entries, of which the packaged driver exposed 19 eligible slices. Both checks used
+pinned TLS and read only directory listings. This verifies recovery after restart, not hot removal or the
+behavior of a blank card. Version `0.1.2` incorrectly advertised an empty mount without the card.
+
+**Regression check (`0.1.3`).** On isolated stock beta.4 with a simulated printer, the same `false` report
+returned zero mounts. Directory, direct file and preview requests returned `LISTING_REFUSED` without any
+FTPS connection. A subsequent `true` report restored browsing and file previews in the same MQTT session.
+After opting in on the live `0.1.3` installation, Connect reported one read-only `/sdcard` mount on the
+current connection. No second physical card removal was tested. On beta.4, observing that mount requires
+`observe`; forcing a refresh or listing files requires `operate` even though this driver cannot write files.
+The read-only client received HTTP 403 for the live directory listing, so the 19-file count above is from
+the isolated driver check, not a production API listing.
+
+**Browser acceptance (`0.2.0`).** With a simulated X1C on stock beta.4, Chrome opened the packaged page,
+listed and selected slices with zero `RETR`s, then displayed a synthetic PNG with one `RETR` on Preview.
+After the live upgrade, the same print remained active. The signed-in Safari session showed 20 eligible
+slices, search, sort and the Preview control, with no thumbnail requests. The live timestamp check read
+only directory metadata: even the newest `LIST` date was several days behind the confirmed upload date.
+The printer report supplied no usable clock reference. No offset correction is applied.
 
 **Hardware verification is separate.** Only with explicit permission, use `panda-connect-probe -probe-storage`
 with the existing `-address`, `-serial`, `-access-code-file` and `-tls-fingerprint` options, `-firmware` set
@@ -288,9 +350,74 @@ Keep the command line private. Stop on pin mismatch; never enroll a new pin from
 probe does not enable the module. To roll back, set `read_only_storage` to `false` and reconnect; verify
 that storage requests are refused and no FTPS connections are made. Stock beta.4 keeps advertising the reads.
 
+### X1 Carbon live camera
+
+**Off by default, independent of storage.** Starting with `0.3.0`, open **Panda Connect** over HTTPS, select
+an eligible printer and choose **Play camera**. From `0.4.0` you can also use the printer’s **Cameras**
+and **Now** tabs after registering a camera. Use a browser with WebCodecs H.264 support. No SD card, extra
+browser pairing, FFmpeg, published port or custom Connect server is needed.
+
+To enable it, verify LAN live view on the X1C and the SHA-256 fingerprint of the camera's leaf certificate
+on port 322. Set the driver option `live_camera: true` and set `camera_tls_fingerprint` in that printer's
+endpoint options, then reconnect. Verify the camera fingerprint separately even if it matches MQTT. Never
+put the LAN code in a URL or replace a pin just because the certificate changed. The camera uses the
+existing `access_code_file` and the same literal private IPv4 address as pinned MQTT. Only the driver
+instance `panda-connect` and X1 Carbon firmware `01.12.01.00` are supported. Set `live_camera: false`
+and reconnect to disable it without affecting the storage setting.
+
+**Native camera setup (optional, one binding per driver):**
+
+1. Choose a unique camera name such as `x1c-chamber`. In the driver settings set `native_camera` to
+   `x1c-chamber:<printer UUID>` using the X1C's full lowercase Connect printer ID, not its serial.
+   Keep `live_camera: true`, the verified endpoint options and your existing storage setting.
+2. Reload Connect, then open **Printers → X1 Carbon → Cameras → Add camera**. Choose the Panda
+   **X1 Carbon** type and enter the same camera name. No stream URL, password or additional port is needed.
+   Don't choose the generic camera. The first serving camera also appears on **Now**.
+3. Wait for the standby illustration, then select **Live**. If you opened Now before the camera was
+   ready, reload it. Connect beta.4 requires a still image before it offers the module's live view.
+   Panda supplies a periodically refreshed JPEG illustration, not a photo. Connect can announce this
+   as a camera frame. It does not require a connection to the printer's camera.
+
+Disabling or changing the binding stops the illustration updates but does not remove the camera from
+Connect. The last illustration may stay visible for five minutes. Remove the old entry under **Cameras**
+when retiring the integration. Confirm the exact name first; removal also deletes that camera's grants.
+
+**Who can watch:** users need `view_resource` on the driver and `observe` on the printer. For the
+bound printer they also need `observe` on its camera, including from the original Panda page. Connect
+can copy printer grants when creating the camera. Review access before enabling it. The module checks
+permissions on each request as the signed-in caller. It requires exactly one matching connected session.
+Metadata checks don't start video. Keep the name and binding together: deleting the camera may disable
+playback, and clearing the binding restores printer-only checks. To disable video, turn off `live_camera`.
+
+The manifest declares `operate` because Connect requires it for a module that offers a camera type.
+On beta.4 the module can supply its own camera's illustration without a printer grant. Do not grant the
+module operator rights on a printer. Viewers don't need `operate` to watch video.
+
+The first viewer opens a pinned RTSPS connection. Viewers share that connection through short, non-cacheable
+requests to Connect. The module buffers at most 120 recent H.264 access units (4 MiB total) in memory and
+does not record them. **Stop camera**, changing printers, leaving the page or hiding the tab clears the
+picture and stops polling. The stream closes about three seconds after the last viewer stops polling.
+An interrupted stream needs another explicit start. After a pin or authentication error, verify the
+certificate and access code before reconnecting the monitor. This client supports a single H.264 track
+with RTP over TCP and marked access units up to 512 KiB. No audio, recording or printer snapshots are provided.
+
+**Verification.** On isolated stock beta.4, the packaged driver played synthetic 1080p video in Safari and
+Chrome. Two Chrome viewers shared one simulated camera connection. Disabling the camera prevented dials;
+a mismatched pin prevented authentication and playback. Separate signed-in tests verified that revoking
+printer or driver access stopped delivery on the next request. On a real LAN-only X1C, a pinned RTSPS
+`DESCRIBE` authenticated with Digest and reported one H.264 track. A separate eight-second stream check
+while printing assembled 240 H.264 access units, including eight keyframes. The largest unit was 32,081 bytes.
+This check counted units in memory without displaying or recording video; it did not test browser playback.
+
+With the packaged `0.4.0` driver, Chrome played synthetic 1080p video in **Cameras** and **Now**. Revoking
+camera access blocked both the native and extension routes while printer access remained available.
+An unfocused Safari window showed moving synthetic video but stopped when polling gaps exceeded the
+idle timeout. Keep the window in front and restart Live if needed. On the installed stock host, signed-in
+Safari showed the standby illustration and Live button on both tabs without starting a real stream.
+
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.1.1`, license
+- **Module identity:** short name `panda-connect`, version `0.4.0`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -299,29 +426,31 @@ that storage requests are refused and no FTPS connections are made. Stock beta.4
   only model `X1 Carbon` (exact `ota.product_name` `Bambu Lab X1-Carbon`) and
   declare `core.command.send_state_info`, `core.command.send_info` and
   `core.command.send_file_info` as the ceiling. A session gets only status
-  refresh unless it is [eligible for storage](#x1-carbon-storage-and-previews),
-  which none is on the shipped module. All 7 normalized states declare
-  only autonomous transitions and accept those three verbs.
+  refresh unless it is [eligible for storage](#x1-carbon-storage-and-previews).
+  All 7 normalized states declare only autonomous transitions and accept those
+  three verbs.
   H3C, A1 mini, P2S, unhyphenated `Bambu Lab X1 Carbon`, and unknown models are
   refused after `get_version` before `pushall`. Control and transfer verbs and
   interfaces (`FileManager`, `Transfers`) are omitted; `Filesystem` is exposed
   only by an eligible session.
 - **Module settings (`options`):** optional `timeout` (`duration`, default
-  `15s`), `stale_after` (`duration`, default `2m0s`) and `read_only_storage`
-  (`bool`, default `false`, currently gated off). Unknown fields and
+  `15s`), `stale_after` (`duration`, default `2m0s`), `read_only_storage` and `live_camera`
+  (both `bool`, default `false`), and `native_camera` (string, empty by default). Unknown fields and
   non-positive durations are rejected. Diagnostics log only to stderr; stdout
   carries only the wire handshake and RPC stream.
 - **Allowed endpoint options:** `serial`, `access_code_file`, `tls_fingerprint`
-  or `ca_file` (not both; no unverified TLS), and optional `tls_server_name`.
+  or `ca_file` (not both; no unverified TLS), optional `tls_server_name` and `camera_tls_fingerprint`.
   Any other endpoint option (including `allow_uploads`, `print_manifest_file`,
   and `ftps_port`) is rejected with `INVALID_CONFIG` before dialing.
 - **Manifest semantics note:** `module.yaml` requires `core: ">=0.1.0-beta.4"`
-  and `core-driver.state`, `core-driver.capabilities`, and `core-driver.ended`.
+  and `core-driver.state`, `core-driver.capabilities`, `core-driver.ended`, `core-device.get`,
+  `core-access.check` and `core-camera.accept`.
   It omits `core-driver.content` and `core-driver.progress` because uploads are
   absent. Under `v0.1.0-beta.4`, manifest `egress` entries accept only a static
   `host` or a module-level `string`/`url` option, not per-endpoint
   `endpoint.Address`, so `egress` is omitted even though the module dials each
-  configured endpoint address over TLS/MQTT (default port `8883`).
+  configured endpoint address over TLS/MQTT (default port `8883`) and, only on demand for eligible
+  sessions, implicit FTPS on port `990` or RTSPS on port `322`.
 - **Nested server alignment:** updating the root module to Go `1.27.5` and SDK
   `v0.1.0-beta.4` required aligning `server/go.mod` to Go `1.27.5`,
   `prusa-connect v0.1.0-beta.4`, and SDK `v0.1.0-beta.4` because its local
@@ -340,9 +469,12 @@ that storage requests are refused and no FTPS connections are made. Stock beta.4
   `6` (B3->`0.6`), and `255` (none); `0, 2, 3, 4, 7` and `254` with attached AMS
   remain unverified on hardware. Malformed optional AMS, `vt_tray`, or chamber
   fields fail closed to unknown/cleared state without ending the monitor session.
-- **Reproducible Linux ARM64 packaging:**
+- **Reproducible Linux ARM64 packaging:** use Go 1.27.5, Node.js 24 or newer, npm and Python 3.
+  The UI uses the Svelte compiler pinned in `ui/package-lock.json` and the stock host's Svelte runtime.
 
 ```sh
+npm --prefix ui ci --ignore-scripts
+npm --prefix ui test
 ./scripts/package-module.sh
 ```
 
@@ -353,8 +485,9 @@ existing release directory, and writes:
 
 - `$OUT_DIR/panda-connect/module.yaml`
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
+- `$OUT_DIR/panda-connect/ui/` (browser entry, page, native camera view, reader, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.1.1.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.4.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

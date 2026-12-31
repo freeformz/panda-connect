@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.1.1
+version: 0.4.0
 license: AGPL-3.0-only
 contract_major: 1
 require:
@@ -8,6 +8,13 @@ require:
   core-driver.state: "*"
   core-driver.capabilities: "*"
   core-driver.ended: "*"
+  core-access.check: "*"
+  core-camera.accept: "*"
+  core-device.get: "*"
+permissions:
+  - operate
+checks:
+  - observe
 options:
   - key: timeout
     type: duration
@@ -21,14 +28,40 @@ options:
     type: bool
     default: "false"
     summary: >-
-      Opt in to read-only card browsing. Enables nothing yet: no X1 Carbon firmware is verified. Stock host beta.4
+      Browse root .gcode.3mf files read-only on pinned X1 Carbon firmware 01.12.01.00. Stock host beta.4
       advertises the file reads on every session regardless of this setting.
+  - key: live_camera
+    type: bool
+    default: "false"
+    summary: >-
+      Offer the on-demand camera live view on pinned X1 Carbon firmware 01.12.01.00. Each endpoint also needs a
+      literal private IPv4 address, tls_fingerprint and its own camera_tls_fingerprint.
+  - key: native_camera
+    type: string
+    default: ""
+    summary: >-
+      Bind the native X1 Carbon camera view to one declared camera and printer as <camera-name>:<printer-UUIDv4>.
+      The native view remains off unless live_camera is also true.
 platforms:
   - linux_arm64
-title: Panda Connect (X1 Carbon Monitor)
-summary: Read-only local MQTT monitoring for Bambu Lab X1 Carbon printers.
+title: Panda Connect (X1 Carbon)
+summary: Monitor Bambu Lab X1 Carbon printers locally and browse SD card slices with optional read-only file previews.
 issue_tracker: https://github.com/skaronator/panda-connect/issues
 lifecycle: experimental
+camera_types:
+  - name: x1c
+    title: X1 Carbon
+ui:
+  entry: ui/index.js
+  library: ">=0.1.0 <1.0.0"
+  contributes:
+    camera_view:
+      - id: x1c
+        title: X1 Carbon
+    pages:
+      - path: files
+        title: Panda Connect
+        icon: printer
 driver:
   dialect:
     brands:

@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   checks:
-    name: Go tests and lint
+    name: Go and module UI checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -33,6 +33,14 @@ jobs:
           cache-dependency-path: |
             go.sum
             server/go.sum
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+      - name: Test the Panda Connect UI and driver archive
+        run: |
+          npm --prefix ui ci --ignore-scripts
+          npm --prefix ui test
+          python3 scripts/test_package_module.py
       - name: Run race tests
         run: |
           go test -race -count=1 ./...

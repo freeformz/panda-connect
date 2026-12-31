@@ -77,9 +77,23 @@ func TestModuleManifest(t *testing.T) {
 			caps = append(caps, req.Capability)
 		}
 	}
-	wantCaps := []string{"driver.capabilities", "driver.ended", "driver.state"}
+	wantCaps := []string{"access.check", "camera.accept", "device.get", "driver.capabilities", "driver.ended", "driver.state"}
 	if !reflect.DeepEqual(caps, wantCaps) {
 		t.Fatalf("required capabilities = %v, want %v", caps, wantCaps)
+	}
+	if !slices.Equal(held.Permissions, []string{"operate"}) || !slices.Equal(held.Checks, []string{"observe"}) || len(held.Egress) != 0 || len(held.AllowedOrigins) != 0 {
+		t.Fatalf("unexpected permissions=%v checks=%v egress=%v origins=%v", held.Permissions, held.Checks, held.Egress, held.AllowedOrigins)
+	}
+	wantUI := &manifest.UI{
+		Entry:   "ui/index.js",
+		Library: ">=0.1.0 <1.0.0",
+		Contributes: manifest.Contributes{
+			Pages:    []manifest.Page{{Path: "files", Title: "Panda Connect", Icon: "printer"}},
+			Sections: map[manifest.SlotName][]manifest.Section{manifest.SlotCameraView: {{ID: "x1c", Title: "X1 Carbon"}}},
+		},
+	}
+	if !reflect.DeepEqual(held.UI, wantUI) {
+		t.Fatalf("ui = %+v, want %+v", held.UI, wantUI)
 	}
 	if held.Driver == nil {
 		t.Fatal("missing driver block")
@@ -116,6 +130,8 @@ func TestModuleManifest(t *testing.T) {
 		{Key: "timeout", Type: extension.OptionDuration, Default: bambu.DefaultTimeout.String()},
 		{Key: "stale_after", Type: extension.OptionDuration, Default: "2m0s"},
 		{Key: "read_only_storage", Type: extension.OptionBool, Default: "false"},
+		{Key: "live_camera", Type: extension.OptionBool, Default: "false"},
+		{Key: "native_camera", Type: extension.OptionString, Default: ""},
 	}
 	if len(held.Options) != len(wantOpts) {
 		t.Fatalf("options = %+v, want %d entries", held.Options, len(wantOpts))
@@ -203,13 +219,15 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}
 
 	// Bad settings must fail configure.
-	for _, bad := range []string{`{"timeout":"bad"}`, `{"extra":1}`, `{"read_only_storage":"true"}`} {
+	for _, bad := range []string{
+		`{"timeout":"bad"}`, `{"extra":1}`, `{"read_only_storage":"true"}`, `{"live_camera":1}`,
+	} {
 		_, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{Config: json.RawMessage(bad)})
 		if err == nil {
 			t.Fatalf("plugin.configure accepted %s", bad)
 		}
 	}
-	// Opting in enables nothing in the shipped binary: it holds no verified firmware.
+	// Opting in must not enable a neighboring firmware version.
 	if _, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{
 		Config: json.RawMessage(`{"timeout":"2s","stale_after":"10s","read_only_storage":true}`),
 	}); err != nil {
@@ -217,6 +235,7 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}
 
 	x1c := startFakeMQTT(t, "X1C-SUB-001", "x1c-version.synthetic.json", "x1c-running.synthetic.json")
+	x1c.version = bytes.ReplaceAll(x1c.version, []byte("01.12.01.00"), []byte("01.12.01.01"))
 	session, err := client.Connect(t.Context(), conn, conn.Done(), x1c.endpoint, bambu.X1CBaseline())
 	if err != nil {
 		t.Fatalf("wire connect failed: %v", err)
@@ -226,7 +245,7 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 		Model:    "X1 Carbon",
 		Serial:   "X1C-SUB-001",
 		UnitUID:  "bambu:X1C-SUB-001",
-		Firmware: connectorapi.NewFirmwareLabel("01.12.01.00"),
+		Firmware: connectorapi.NewFirmwareLabel("01.12.01.01"),
 	}
 	if session.Identity() != wantID {
 		t.Fatalf("identity = %+v, want %+v", session.Identity(), wantID)
@@ -309,6 +328,25 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 		t.Fatalf("job id changed on redial: %s", state2)
 	}
 
+	// The same opt-in now grants just the read interface on the exact probed firmware. No FTPS request is needed.
+	verified := startFakeMQTT(t, "X1C-SUB-001", "x1c-version.synthetic.json", "x1c-running.synthetic.json")
+	eligible, err := client.Connect(t.Context(), conn, conn.Done(), verified.endpoint, bambu.X1CBaseline())
+	if err != nil {
+		t.Fatalf("eligible wire connect failed: %v", err)
+	}
+	if _, ok := eligible.(connectorapi.Filesystem); !ok {
+		t.Fatal("eligible subprocess session lacks Filesystem")
+	}
+	if _, ok := eligible.(connectorapi.FileManager); ok {
+		t.Fatal("eligible subprocess session exposes FileManager")
+	}
+	if _, ok := eligible.(connectorapi.Transfers); ok {
+		t.Fatal("eligible subprocess session exposes Transfers")
+	}
+	if err := eligible.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Clean shutdown closes child session and exits cleanly.
 	if _, err := conn.Call(t.Context(), wirerpc.MethodShutdown, nil); err != nil {
 		t.Fatalf("plugin.shutdown failed: %v", err)
@@ -325,7 +363,7 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("second plugin.configure failed: %v", err)
 	}
-	killedSession, err := client2.Connect(t.Context(), conn2, conn2.Done(), x1c.endpoint, bambu.X1CBaseline())
+	killedSession, err := client2.Connect(t.Context(), conn2, conn2.Done(), verified.endpoint, bambu.X1CBaseline())
 	if err != nil {
 		t.Fatalf("second wire connect failed: %v", err)
 	}

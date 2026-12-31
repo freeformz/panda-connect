@@ -45,24 +45,27 @@ func (s x1cStorageSession) Do(ctx context.Context, cmd connectorapi.Command) (co
 func (d *X1CMonitor) storageRoot(
 	firmware connectorapi.FirmwareLabel, options map[string]string, profile connectorapi.Set,
 ) (root string, grant connectorapi.Set, eligible bool) {
-	root, verified := d.storageRoots[firmware.String()]
+	root = d.storageRoots[firmware.String()]
 	grant = x1cReadCapabilities().Intersect(profile)
-	eligible = d.readOnlyStorage && verified && options["tls_fingerprint"] != "" &&
+	eligible = d.readOnlyStorage && root == "/" && options["tls_fingerprint"] != "" &&
 		grant.Has(connectorapi.VerbSendInfo) && grant.Has(connectorapi.VerbSendFileInfo)
 	return root, grant, eligible
 }
 
-// jobPathFor returns the job path mapping of an identified session, or nil to keep monitoring-only telemetry. A storage
-// session publishes only paths under the prefix verified for its firmware, so an unverified gcode_file never names an
-// exposed file.
-func (d *X1CMonitor) jobPathFor(
+// storageTelemetryFor selects the job path mapping and card signal of an eligible session. A storage session
+// publishes only paths under the prefix verified for its firmware, independently of any card presence reports.
+func (d *X1CMonitor) storageTelemetryFor(
 	firmware connectorapi.FirmwareLabel, options map[string]string, profile connectorapi.Set,
-) func(string) (string, bool) {
+) (func(string) (string, bool), *x1cMedia) {
 	if _, _, eligible := d.storageRoot(firmware, options, profile); !eligible {
-		return nil
+		return nil, nil
+	}
+	var media *x1cMedia
+	if firmware.String() == "01.12.01.00" { // print.sdcard verified with and without media on this firmware only.
+		media = &x1cMedia{removed: make(chan struct{})}
 	}
 	prefix := d.jobPrefixes[firmware.String()]
-	return func(raw string) (string, bool) { return x1cJobPath(prefix, raw) }
+	return func(raw string) (string, bool) { return x1cJobPath(prefix, raw) }, media
 }
 
 // x1cJobPath maps a raw gcode_file under the verified prefix to a path on the sdcard mount. It only compares text: it
@@ -94,13 +97,15 @@ func (d *X1CMonitor) storageFor(
 	pin, secretFile := options["tls_fingerprint"], options["access_code_file"]
 	host, _, _ := net.SplitHostPort(address) // mqttAddress has already validated it.
 	ftpsAddress, open := net.JoinHostPort(host, x1cFTPSPort), d.openStorage
-	return newX1CStorage(s.done, root, func(ctx context.Context) (x1cReader, error) {
+	storage := newX1CStorage(s.done, root, func(ctx context.Context) (x1cReader, error) {
 		code, err := readSecret(secretFile)
 		if err != nil {
 			return nil, x1cRefused("cannot read printer access-code file")
 		}
 		return open(ctx, ftpsAddress, pin, code)
-	}), grant
+	})
+	storage.media = s.x1cMedia
+	return storage, grant
 }
 
 func openX1CFTPS(ctx context.Context, address, pin, accessCode string) (x1cReader, error) {

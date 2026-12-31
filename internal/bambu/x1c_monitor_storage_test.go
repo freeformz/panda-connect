@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -70,7 +71,6 @@ func (c *fakeX1CCard) recorded() ([][3]string, []string) {
 func syntheticX1CStorage(card *fakeX1CCard) *X1CMonitor {
 	d := NewX1CDriver(time.Second)
 	d.readOnlyStorage = true
-	d.storageRoots = map[string]string{syntheticX1CFirmware: "/"}
 	d.openStorage = card.open
 	return d
 }
@@ -104,8 +104,8 @@ func TestX1CBaselineNamesReadsWhateverTheSettings(t *testing.T) {
 	} {
 		d := NewX1CDriver(time.Second) // Holds the production firmware table.
 		d.readOnlyStorage = test.optIn
-		if test.verified {
-			d.storageRoots = map[string]string{syntheticX1CFirmware: "/"}
+		if !test.verified {
+			d.storageRoots = nil
 		}
 		baseline := d.Baseline()
 		if !reflect.DeepEqual(baseline, X1CBaseline()) || !baseline.Has(connectorapi.VerbSendInfo) ||
@@ -282,13 +282,15 @@ func TestX1CStorageIneligibleOverWire(t *testing.T) {
 		"option off without a profile": {
 			change: func(_ *testing.T, d *X1CMonitor, _ *fakePrinter) { d.readOnlyStorage = false },
 		},
-		"production firmware table": {
-			change:  func(_ *testing.T, d *X1CMonitor, _ *fakePrinter) { d.storageRoots = x1cVerifiedStorageRoots() },
+		"non-root mapping": {
+			change: func(_ *testing.T, d *X1CMonitor, _ *fakePrinter) {
+				d.storageRoots[syntheticX1CFirmware] = "/cache"
+			},
 			profile: stock,
 		},
-		"other verified firmware": {
-			change: func(_ *testing.T, d *X1CMonitor, _ *fakePrinter) {
-				d.storageRoots = map[string]string{"01.00.00.00": "/"}
+		"neighboring firmware": {
+			change: func(_ *testing.T, _ *X1CMonitor, p *fakePrinter) {
+				p.version = []byte(strings.ReplaceAll(string(p.version), syntheticX1CFirmware, "01.12.01.01"))
 			},
 			profile: stock,
 		},
@@ -343,8 +345,8 @@ func useCAOnly(t *testing.T, _ *X1CMonitor, p *fakePrinter) {
 }
 
 func TestX1CStorageOptInConfig(t *testing.T) {
-	if roots := x1cVerifiedStorageRoots(); len(roots) != 0 {
-		t.Fatalf("production firmware table must stay empty without an approved probe: %v", roots)
+	if roots := x1cVerifiedStorageRoots(); len(roots) != 1 || roots[syntheticX1CFirmware] != "/" {
+		t.Fatalf("unexpected production firmware mapping: %v", roots)
 	}
 	for raw, want := range map[string]bool{
 		`{}`:                          false,
@@ -363,5 +365,200 @@ func TestX1CStorageOptInConfig(t *testing.T) {
 		if _, err := NewX1C(connectorapi.Spec{Config: json.RawMessage(raw)}); !fault.HasCode(err, InvalidConfig.Code()) {
 			t.Fatalf("accepted %s: %v", raw, err)
 		}
+	}
+}
+
+func x1cMediaWire(t *testing.T, card *fakeX1CReader, staleAfter time.Duration) *x1cWireRemote {
+	t.Helper()
+	d := NewX1CDriver(5 * time.Second)
+	d.readOnlyStorage = true
+	d.driver.staleAfter = staleAfter
+	d.openStorage = func(ctx context.Context, _, _, _ string) (x1cReader, error) { return card.open(ctx) }
+	wire, _, _, _ := startX1CWire(t, d)
+	return wire
+}
+
+func connectX1CMedia(t *testing.T, wire *x1cWireRemote, p *fakePrinter) (connectorapi.Session, connectorapi.Filesystem) {
+	t.Helper()
+	s, err := wire.Connect(t.Context(), p.endpoint, grantedX1CReads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, ok := s.(connectorapi.Filesystem)
+	if !ok {
+		t.Fatal("eligible session lost its filesystem")
+	}
+	readUntil(t, s.State(), "/state")
+	return s, files
+}
+
+// Send an unsolicited status report and wait for its state patch, not a refresh (which would replace the delta).
+func pushX1CMedia(t *testing.T, p *fakePrinter, s connectorapi.Session, fields string) {
+	t.Helper()
+	pushX1CStatus(t, p, s, `{"print":{"command":"push_status","gcode_state":"IDLE",`+fields+`}}`)
+}
+
+func pushX1CStatus(t *testing.T, p *fakePrinter, s connectorapi.Session, frame string) {
+	t.Helper()
+	p.mu.Lock()
+	for c := range p.connections {
+		if err := p.sendTo(c, []byte(frame)); err != nil {
+			p.mu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	p.mu.Unlock()
+	readUntil(t, s.State(), "/state")
+}
+
+func TestX1CStorageMediaOutInOutOverWire(t *testing.T) {
+	card := &fakeX1CReader{listings: map[string]string{"/": ""}} // Empty LIST with or without a card.
+	wire := x1cMediaWire(t, card, time.Minute)
+	p := x1cFake(t, "x1c-running.synthetic.json")
+	p.report = []byte(strings.Replace(string(p.report), `"sdcard":true`, `"sdcard":false`, 1))
+	s, files := connectX1CMedia(t, wire, p)
+	defer s.Close()
+	absent := func() {
+		t.Helper()
+		before := card.recorded()
+		if mounts, err := files.Storages(t.Context()); err != nil || len(mounts) != 0 {
+			t.Fatalf("absent card mounts: %+v %v", mounts, err)
+		}
+		if root, err := files.List(t.Context(), ""); err != nil || !root.Directory.Folder || len(root.Entries) != 0 {
+			t.Fatalf("absent card root: %+v %v", root, err)
+		}
+		for _, path := range []string{"sdcard", "sdcard/model.gcode.3mf"} {
+			if _, err := files.List(t.Context(), path); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+				t.Fatalf("absent card %s: %v", path, err)
+			}
+		}
+		if got := card.recorded(); !slices.Equal(got, before) {
+			t.Fatalf("touched FTPS with no card: %v", got)
+		}
+	}
+	absent()
+	pushX1CMedia(t, p, s, `"msg":1`)
+	absent()
+	pushX1CMedia(t, p, s, `"msg":1,"sdcard":true`)
+	if mounts, err := files.Storages(t.Context()); err != nil || len(mounts) != 1 || !mounts[0].ReadOnly {
+		t.Fatalf("inserted card mounts: %+v %v", mounts, err)
+	}
+	if listing, err := files.List(t.Context(), "sdcard"); err != nil || !listing.Directory.Folder || len(listing.Entries) != 0 {
+		t.Fatalf("inserted empty card: %+v %v", listing, err)
+	}
+	if got := card.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "CLOSE", "OPEN", "LIST /", "CLOSE"}) {
+		t.Fatalf("inserted card probes: %v", got)
+	}
+	pushX1CMedia(t, p, s, `"msg":1,"sdcard":false`)
+	absent()
+	if got := p.requests.Load(); got != 2 {
+		t.Fatalf("unexpected MQTT requests: %d", got)
+	}
+}
+
+func TestX1CStorageMediaUnknownAndReconnectOverWire(t *testing.T) {
+	card := &fakeX1CReader{listErr: errors.New("550 unavailable")}
+	wire := x1cMediaWire(t, card, time.Minute)
+	p := x1cFake(t, "x1c-running.synthetic.json")
+	p.report = []byte(`{"print":{"command":"push_status","msg":0,"gcode_state":"IDLE"}}`)
+	s, files := connectX1CMedia(t, wire, p)
+	probe := func(files connectorapi.Filesystem) {
+		t.Helper()
+		before := len(card.recorded())
+		if mounts, err := files.Storages(t.Context()); !fault.HasCode(err, connectorapi.ListingRefused.Code()) || len(mounts) != 0 {
+			t.Fatalf("FTPS failure mistaken for card presence or absence: %+v %v", mounts, err)
+		}
+		if got := card.recorded()[before:]; !slices.Equal(got, []string{"OPEN", "LIST /", "CLOSE"}) {
+			t.Fatalf("expected a fresh FTPS probe, got %v", got)
+		}
+	}
+	probe(files)
+	pushX1CStatus(t, p, s, `{"print":{"sdcard":false},"print":{"command":"push_status","msg":0,"gcode_state":"IDLE"}}`)
+	probe(files)
+	pushX1CMedia(t, p, s, `"msg":0,"SDCARD":false`)
+	probe(files)
+	for _, fields := range []string{`"msg":0`, `"msg":0,"sdcard":null`, `"msg":1,"sdcard":null`,
+		`"msg":0,"sdcard":"false"`, `"msg":1,"sdcard":0`, `"msg":1,"sdcard":{}`, `"msg":0,"sdcard":true`} {
+		pushX1CMedia(t, p, s, `"msg":1,"sdcard":false`)
+		pushX1CMedia(t, p, s, fields)
+		probe(files)
+	}
+	pushX1CMedia(t, p, s, `"msg":0,"sdcard":false`)
+	if mounts, err := files.Storages(t.Context()); err != nil || len(mounts) != 0 {
+		t.Fatalf("full report did not clear mount: %+v %v", mounts, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reconnected, fresh := connectX1CMedia(t, wire, p)
+	defer reconnected.Close()
+	probe(fresh)
+}
+
+func TestX1CStorageMediaExpiresOverWire(t *testing.T) {
+	card := &fakeX1CReader{listings: map[string]string{"/": ""}}
+	wire := x1cMediaWire(t, card, 500*time.Millisecond)
+	p := x1cFake(t, "x1c-running.synthetic.json")
+	s, files := connectX1CMedia(t, wire, p)
+	defer s.Close()
+	pushX1CMedia(t, p, s, `"msg":1,"sdcard":false`)
+	if mounts, err := files.Storages(t.Context()); err != nil || len(mounts) != 0 {
+		t.Fatalf("fresh absence ignored: %+v %v", mounts, err)
+	}
+	// Unrelated deltas keep the session alive but cannot extend the card observation.
+	for range 6 {
+		time.Sleep(100 * time.Millisecond)
+		pushX1CMedia(t, p, s, `"msg":1`)
+	}
+	if mounts, err := files.Storages(t.Context()); !fault.HasCode(err, connectorapi.ListingRefused.Code()) || len(mounts) != 0 {
+		t.Fatalf("stale absence did not make storage unavailable: %+v %v", mounts, err)
+	}
+	for _, path := range []string{"", "sdcard", "sdcard/model.gcode.3mf"} {
+		if _, err := files.List(t.Context(), path); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+			t.Fatalf("stale card %s: %v", path, err)
+		}
+	}
+	if got := card.recorded(); len(got) != 0 {
+		t.Fatalf("FTPS cannot clear a stale negative: %v", got)
+	}
+	if got := p.requests.Load(); got != 2 {
+		t.Fatalf("unexpected MQTT polling: %d requests", got)
+	}
+	pushX1CMedia(t, p, s, `"msg":1,"sdcard":true`)
+	if mounts, err := files.Storages(t.Context()); err != nil || len(mounts) != 1 {
+		t.Fatalf("fresh insertion ignored: %+v %v", mounts, err)
+	}
+	if got := card.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "CLOSE"}) {
+		t.Fatalf("probes: %v", got)
+	}
+}
+
+func TestX1CStorageMediaRemovalDuringReadOverWire(t *testing.T) {
+	card := &fakeX1CReader{blockList: true, entered: make(chan struct{}, 1)}
+	wire := x1cMediaWire(t, card, time.Minute)
+	p := x1cFake(t, "x1c-running.synthetic.json")
+	s, files := connectX1CMedia(t, wire, p)
+	defer s.Close()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := files.List(t.Context(), "sdcard/model.gcode.3mf")
+		finished <- err
+	}()
+	select {
+	case <-card.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("LIST did not start")
+	}
+	pushX1CMedia(t, p, s, `"msg":1,"sdcard":false`)
+	select {
+	case err := <-finished:
+		if !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+			t.Fatalf("pending file request: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removal did not cancel LIST")
+	}
+	if got := card.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "CLOSE"}) {
+		t.Fatalf("removal commands: %v", got)
 	}
 }

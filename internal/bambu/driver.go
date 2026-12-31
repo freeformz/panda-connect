@@ -183,8 +183,8 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 	s := newSession(d.timeout, d.staleAfter, serial, nil, d.log)
 	if x1c != nil {
 		// Set before run starts, which needs it to parse the first report.
-		s.jobPath = func(firmware connectorapi.FirmwareLabel) func(string) (string, bool) {
-			return x1c.jobPathFor(firmware, endpoint.Options, profile)
+		s.x1cTelemetry = func(firmware connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia) {
+			return x1c.storageTelemetryFor(firmware, endpoint.Options, profile)
 		}
 	}
 	// Stay within signed 32-bit firmware parsers while avoiding predictable
@@ -295,6 +295,9 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 		return nil, DeviceUnreachable.New("printer disconnected before initial telemetry")
 	}
 	success = true
+	if x1c != nil {
+		x1c.registerCamera(s, address, endpoint.Options)
+	}
 	if model.monitorOnly() || x1c != nil {
 		monitor := monitorSession{Session: s, CountsLink: s, ReportsProbe: s}
 		if x1c != nil {

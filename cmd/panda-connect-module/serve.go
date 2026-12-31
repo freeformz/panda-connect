@@ -1,0 +1,111 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"sync"
+
+	"github.com/prusa3d/prusa-connect/sdk/accessapi"
+	"github.com/prusa3d/prusa-connect/sdk/cameraapi"
+	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
+	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
+	"github.com/prusa3d/prusa-connect/sdk/driverwire"
+	"github.com/prusa3d/prusa-connect/sdk/routesapi"
+	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
+	"github.com/skaronator/panda-connect/internal/bambu"
+)
+
+// serve answers the host on channel until it goes, and then closes every session. It is driverwire.Run of SDK
+// v0.1.0-beta.4 without the handshake, which offers no way to add the camera route.
+func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCameras, log *slog.Logger) error {
+	methods := wirerpc.Methods{}
+	conn, err := wirerpc.NewConn(channel, wirerpc.Options{Role: wirerpc.RoleChild, Methods: methods, Logger: log})
+	if err != nil {
+		return fmt.Errorf("build the session: %w", err)
+	}
+	module := driverwire.NewModule(conn, log)
+	defer module.Close()
+
+	maps.Copy(methods, module.Handlers())
+	cameraClient := cameraapi.NewClient(conn)
+	binding := &cameraBinding{}
+	methods[routesapi.MethodServe] = routesapi.Serve(cameraRoutesConfigured(deviceapi.NewClient(conn), cameras,
+		accessapi.NewClient(conn), binding))
+	methods[wirerpc.MethodInfo] = func(context.Context, wirerpc.Call) (any, error) {
+		fragment, err := cameraFragment()
+		if err != nil {
+			return nil, err
+		}
+		return routesapi.Describe(wirerpc.Info{
+			Name: bambu.X1CModuleName, Version: bambu.X1CModuleVersion, Contract: wirerpc.Contract,
+			Serves: append(driverwire.Methods(), wirerpc.MethodConfigure),
+		}, fragment)
+	}
+	var mu sync.Mutex
+	var current *bambu.X1CMonitor
+	var nativeCancel context.CancelFunc
+	stopCamera := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		binding.mu.Lock()
+		defer binding.mu.Unlock()
+		if current != nil {
+			current.RetireCameras()
+			current = nil
+		}
+		if nativeCancel != nil {
+			nativeCancel()
+			nativeCancel = nil
+		}
+	}
+	defer stopCamera()
+	methods[wirerpc.MethodConfigure] = wirerpc.ConfigureGranted(
+		func(_ context.Context, settings json.RawMessage, _ wirerpc.Grants) error {
+			driver, err := bambu.NewX1C(connectorapi.Spec{Config: settings, Logger: log})
+			if err != nil {
+				return err
+			}
+			monitor, ok := driver.(*bambu.X1CMonitor)
+			if !ok {
+				return fmt.Errorf("unexpected driver %T", driver)
+			}
+			monitor.UseCameras(cameras)
+			mu.Lock()
+			defer mu.Unlock()
+			binding.mu.Lock()
+			defer binding.mu.Unlock()
+			if err := module.Use(monitor); err != nil {
+				return err
+			}
+			if nativeCancel != nil {
+				nativeCancel()
+				nativeCancel = nil
+			}
+			if current != nil {
+				current.RetireCameras() // the streams of the previous settings end, its MQTT sessions stay
+			}
+			current = monitor
+			config, active := monitor.NativeCamera()
+			binding.setLocked(config, active)
+			if active {
+				var nativeCtx context.Context
+				nativeCtx, nativeCancel = context.WithCancel(ctx)
+				go runNativeCamera(nativeCtx, cameraClient, config)
+			}
+			return nil
+		})
+	methods[wirerpc.MethodShutdown] = func(context.Context, wirerpc.Call) (any, error) {
+		stopCamera()
+		module.Close()
+		return nil, nil
+	}
+
+	if err := conn.Serve(ctx); err != nil {
+		return fmt.Errorf("serve: %w", err)
+	}
+	return nil
+}

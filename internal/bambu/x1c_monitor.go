@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"maps"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
@@ -16,10 +18,53 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.1.1")
+	X1CModuleVersion = extension.Version("0.4.0")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
+
+// NativeCameraConfig is the fixed camera binding requested by native_camera.
+// It is deliberately only a name and a canonical printer UUID; no request can
+// choose a target at runtime.
+type NativeCameraConfig struct {
+	Name   string
+	Device string
+}
+
+var nativeCameraName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
+// ParseNativeCamera validates the native_camera setting. An empty setting is
+// disabled; any nonempty value must bind exactly one camera to one UUIDv4.
+func ParseNativeCamera(value string) (NativeCameraConfig, error) {
+	if value == "" {
+		return NativeCameraConfig{}, nil
+	}
+	name, device, ok := strings.Cut(value, ":")
+	if !ok || !nativeCameraName.MatchString(name) || !canonicalUUIDv4(device) {
+		return NativeCameraConfig{}, InvalidConfig.New("native_camera must be <camera-name>:<canonical UUIDv4>")
+	}
+	return NativeCameraConfig{Name: name, Device: device}, nil
+}
+
+func canonicalUUIDv4(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+	}
+	return id[14] == '4' && strings.ContainsRune("89ab", rune(id[19]))
+}
 
 // X1CBaseline returns the capability ceiling module.yaml declares for the X1C monitor module: status refresh and the
 // two file reads.
@@ -70,6 +115,12 @@ type X1CMonitor struct {
 	storageRoots    map[string]string // Exact OTA firmware to verified card root.
 	jobPrefixes     map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
 	openStorage     func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
+
+	liveCamera    bool
+	nativeCamera  NativeCameraConfig
+	cameras       *X1CCameras     // nil offers no camera
+	cameraScope   context.Context // parent of this driver's camera streams, until retired
+	retireCameras context.CancelFunc
 }
 
 var _ connectorapi.Outbound = (*X1CMonitor)(nil)
@@ -80,6 +131,8 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 		Timeout         string `json:"timeout"`
 		StaleAfter      string `json:"stale_after"`
 		ReadOnlyStorage bool   `json:"read_only_storage"`
+		LiveCamera      bool   `json:"live_camera"`
+		NativeCamera    string `json:"native_camera"`
 	}{}
 	if raw := bytes.TrimSpace(spec.Config); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -90,6 +143,10 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 		if err := dec.Decode(&struct{}{}); err != io.EOF {
 			return nil, InvalidConfig.New("cannot decode connector settings")
 		}
+	}
+	native, err := ParseNativeCamera(cfg.NativeCamera)
+	if err != nil {
+		return nil, err
 	}
 	d := NewDriver(0)
 	for _, setting := range []struct {
@@ -109,7 +166,14 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	}
 	monitor := newX1CMonitor(d)
 	monitor.readOnlyStorage = cfg.ReadOnlyStorage
+	monitor.liveCamera = cfg.LiveCamera
+	monitor.nativeCamera = native
 	return monitor, nil
+}
+
+// NativeCamera returns the configured binding only when native playback is enabled.
+func (d *X1CMonitor) NativeCamera() (NativeCameraConfig, bool) {
+	return d.nativeCamera, d.liveCamera && d.nativeCamera.Name != ""
 }
 
 // NewX1CDriver constructs an X1C-only monitor driver with a bounded timeout.
@@ -118,9 +182,10 @@ func NewX1CDriver(timeout time.Duration) *X1CMonitor {
 }
 
 func newX1CMonitor(driver *Driver) *X1CMonitor {
+	scope, retire := context.WithCancel(context.Background())
 	return &X1CMonitor{
 		driver: driver, storageRoots: x1cVerifiedStorageRoots(), jobPrefixes: x1cVerifiedJobPrefixes(),
-		openStorage: openX1CFTPS,
+		openStorage: openX1CFTPS, cameraScope: scope, retireCameras: retire,
 	}
 }
 
@@ -140,7 +205,7 @@ func (d *X1CMonitor) Connect(ctx context.Context, endpoint connectorapi.Endpoint
 func validateX1CEndpointOptions(options map[string]string) error {
 	for key := range options {
 		switch key {
-		case "serial", "access_code_file", "tls_fingerprint", "ca_file", "tls_server_name":
+		case "serial", "access_code_file", "tls_fingerprint", "ca_file", "tls_server_name", x1cCameraPinOption:
 		default:
 			return InvalidConfig.New("unsupported endpoint option for X1C monitor")
 		}

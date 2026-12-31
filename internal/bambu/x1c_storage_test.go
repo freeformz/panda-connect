@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
@@ -129,18 +130,17 @@ func x1cArchive(t *testing.T, members map[string][]byte) []byte {
 	return b.Bytes()
 }
 
-// x1cCard mounts /cache holding one single-plate slice.
+// x1cCard has one root slice along with files and a directory that must stay private.
 func x1cCard(t *testing.T) (*fakeX1CReader, []byte) {
 	t.Helper()
 	picture := x1cPNG(t)
 	archive := x1cArchive(t, map[string][]byte{"Metadata/plate_1.png": picture})
 	return &fakeX1CReader{
 		listings: map[string]string{
-			"/":             x1cLine("d", 4096, "cache") + x1cLine("d", 4096, "private"),
-			"/cache":        x1cLine("-", len(archive), "single plate.gcode.3mf") + x1cLine("d", 4096, "nested"),
-			"/cache/nested": "",
+			"/": x1cLine("-", len(archive), "single plate.gcode.3mf") + x1cLine("d", 4096, "cache") +
+				x1cLine("-", 123, "project.3mf") + x1cLine("-", 321, "private.txt"),
 		},
-		files: map[string][]byte{"/cache/single plate.gcode.3mf": archive},
+		files: map[string][]byte{"/single plate.gcode.3mf": archive},
 	}, picture
 }
 
@@ -155,14 +155,14 @@ func assertX1CNoRetrieve(t *testing.T, f *fakeX1CReader) {
 
 func TestX1CStorageBrowse(t *testing.T) {
 	f, _ := x1cCard(t)
-	s := newX1CStorage(nil, "/cache", f.open)
+	s := newX1CStorage(nil, "/", f.open)
 
 	storages, err := s.Storages(t.Context())
 	want := []connectorapi.Storage{{Mountpoint: "/sdcard", Name: "sdcard", Type: "Bambu local storage", ReadOnly: true}}
 	if err != nil || !slices.Equal(storages, want) {
 		t.Fatalf("storages: %+v %v", storages, err)
 	}
-	if got := f.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "LIST /cache", "CLOSE"}) {
+	if got := f.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "CLOSE"}) {
 		t.Fatalf("discovery commands: %v", got)
 	}
 	root, err := s.List(t.Context(), "")
@@ -171,36 +171,34 @@ func TestX1CStorageBrowse(t *testing.T) {
 		t.Fatalf("root: %+v %v", root, err)
 	}
 	listing, err := s.List(t.Context(), "sdcard")
-	if err != nil || len(listing.Entries) != 2 || !listing.Directory.ReadOnly {
+	if err != nil || len(listing.Entries) != 1 || !listing.Directory.Folder || !listing.Directory.ReadOnly {
 		t.Fatalf("mount: %+v %v", listing, err)
 	}
 	modified := time.Date(2025, 1, 5, 0, 0, 0, 0, time.UTC).Unix()
-	file, folder := listing.Entries[0], listing.Entries[1]
-	if file.Path != "sdcard/single plate.gcode.3mf" || file.Size != int64(len(f.files["/cache/single plate.gcode.3mf"])) ||
-		file.Modified != modified || !file.ReadOnly || file.Preview != nil {
+	file := listing.Entries[0]
+	if file.Path != "sdcard/single plate.gcode.3mf" || file.Size != int64(len(f.files["/single plate.gcode.3mf"])) ||
+		file.Modified != modified || file.Folder || !file.ReadOnly || file.Preview != nil {
 		t.Fatalf("file entry: %+v", file)
-	}
-	if !folder.Folder || folder.Size != 0 || folder.Path != "sdcard/nested" {
-		t.Fatalf("folder entry: %+v", folder)
-	}
-	nested, err := s.List(t.Context(), "sdcard/nested")
-	if err != nil || !nested.Directory.Folder || nested.Directory.Modified != modified || len(nested.Entries) != 0 {
-		t.Fatalf("nested: %+v %v", nested, err)
 	}
 	assertX1CNoRetrieve(t, f)
 }
 
-func TestX1CStorageTopDirectoryRoot(t *testing.T) {
+func TestX1CStorageEmptyRootIsNotMissingMedia(t *testing.T) {
 	f, _ := x1cCard(t)
-	listing, err := newX1CStorage(nil, "/", f.open).List(t.Context(), "sdcard")
-	if err != nil || len(listing.Entries) != 2 {
+	f.listings["/"] = ""
+	s := newX1CStorage(nil, "/", f.open)
+	if storages, err := s.Storages(t.Context()); err != nil || len(storages) != 1 {
+		t.Fatalf("storages: %+v %v", storages, err)
+	}
+	if listing, err := s.List(t.Context(), "sdcard"); err != nil || len(listing.Entries) != 0 || !listing.Directory.Folder {
 		t.Fatalf("listing: %+v %v", listing, err)
 	}
+	assertX1CNoRetrieve(t, f)
 }
 
 func TestX1CStorageSolePlatePreview(t *testing.T) {
 	f, picture := x1cCard(t)
-	s := newX1CStorage(nil, "/cache", f.open)
+	s := newX1CStorage(nil, "/", f.open)
 	listing, err := s.List(t.Context(), "sdcard/single plate.gcode.3mf")
 	if err != nil {
 		t.Fatal(err)
@@ -210,10 +208,13 @@ func TestX1CStorageSolePlatePreview(t *testing.T) {
 		file.Path != "sdcard/single plate.gcode.3mf" || file.Name != "single plate.gcode.3mf" || len(listing.Entries) != 0 {
 		t.Fatalf("file: %+v", file)
 	}
+	if got := f.recorded(); !slices.Equal(got, []string{"OPEN", "LIST /", "RETR /single plate.gcode.3mf", "CLOSE"}) {
+		t.Fatalf("thumbnail commands: %v", got)
+	}
 	// A replaced file is read again; nothing is cached.
 	replaced := x1cArchive(t, map[string][]byte{"Metadata/plate_1.png": picture, "Metadata/plate_2.png": picture})
-	f.files["/cache/single plate.gcode.3mf"] = replaced
-	f.listings["/cache"] = x1cLine("-", len(replaced), "single plate.gcode.3mf")
+	f.files["/single plate.gcode.3mf"] = replaced
+	f.listings["/"] = x1cLine("-", len(replaced), "single plate.gcode.3mf")
 	listing, err = s.List(t.Context(), "sdcard/single plate.gcode.3mf")
 	if err != nil || listing.Directory.Preview != nil || listing.Directory.Size != int64(len(replaced)) {
 		t.Fatalf("multi-plate file: %+v %v", listing, err)
@@ -227,20 +228,19 @@ func TestX1CStorageNoPreview(t *testing.T) {
 		content    []byte
 		retrieved  bool
 	}{
-		{"not a slice", "model.3mf", 4, []byte("data"), false},
 		{"empty", "empty.gcode.3mf", 0, nil, false},
 		{"oversized archive", "huge.gcode.3mf", int(x1cpreview.MaxArchiveBytes) + 1, []byte("data"), false},
 		{"not a ZIP", "broken.gcode.3mf", 4, []byte("data"), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, _ := x1cCard(t)
-			f.listings["/cache"] = x1cLine("-", test.size, test.file)
-			f.files["/cache/"+test.file] = test.content
-			listing, err := newX1CStorage(nil, "/cache", f.open).List(t.Context(), "sdcard/"+test.file)
+			f.listings["/"] = x1cLine("-", test.size, test.file)
+			f.files["/"+test.file] = test.content
+			listing, err := newX1CStorage(nil, "/", f.open).List(t.Context(), "sdcard/"+test.file)
 			if err != nil || listing.Directory.Preview != nil || listing.Directory.Size != int64(test.size) {
 				t.Fatalf("listing: %+v %v", listing, err)
 			}
-			if got := slices.Contains(f.recorded(), "RETR /cache/"+test.file); got != test.retrieved {
+			if got := slices.Contains(f.recorded(), "RETR /"+test.file); got != test.retrieved {
 				t.Fatalf("commands: %v", f.recorded())
 			}
 		})
@@ -251,7 +251,7 @@ func TestX1CStorageRetrievalFailures(t *testing.T) {
 	for _, mode := range []string{"error", "short", "long", "unbounded"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _ := x1cCard(t)
-			name := "/cache/single plate.gcode.3mf"
+			name := "/single plate.gcode.3mf"
 			switch mode {
 			case "error":
 				f.retrieveErr = errors.New("secret-code")
@@ -263,7 +263,7 @@ func TestX1CStorageRetrievalFailures(t *testing.T) {
 				f.ignoreLimit = true
 				f.files[name] = make([]byte, int(x1cpreview.MaxArchiveBytes)+1)
 			}
-			listing, err := newX1CStorage(nil, "/cache", f.open).List(t.Context(), "sdcard/single plate.gcode.3mf")
+			listing, err := newX1CStorage(nil, "/", f.open).List(t.Context(), "sdcard/single plate.gcode.3mf")
 			leaked := err != nil && strings.Contains(err.Error(), "secret-code")
 			if !fault.HasCode(err, connectorapi.ListingRefused.Code()) || leaked || listing.Directory.Path != "" {
 				t.Fatalf("listing: %+v %v", listing, err)
@@ -273,7 +273,8 @@ func TestX1CStorageRetrievalFailures(t *testing.T) {
 }
 
 func TestX1CStorageMediaAbsentAndUnavailable(t *testing.T) {
-	absent := fmt.Errorf("550: %w", errX1CMediaAbsent)
+	// Synthetic positive signal only. The production transport has no verified no-card response.
+	absent := fmt.Errorf("confirmed: %w", errX1CMediaAbsent)
 	for _, test := range []struct {
 		name                          string
 		openErr, listErr, retrieveErr error
@@ -285,7 +286,7 @@ func TestX1CStorageMediaAbsentAndUnavailable(t *testing.T) {
 		t.Run("absent at "+test.name, func(t *testing.T) {
 			f, _ := x1cCard(t)
 			f.openErr, f.listErr, f.retrieveErr = test.openErr, test.listErr, test.retrieveErr
-			s := newX1CStorage(nil, "/cache", f.open)
+			s := newX1CStorage(nil, "/", f.open)
 			_, err := s.List(t.Context(), "sdcard/single plate.gcode.3mf")
 			if !errors.Is(err, connectorapi.ErrNothingAtPath) || !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
 				t.Fatalf("list: %v", err)
@@ -307,11 +308,13 @@ func TestX1CStorageMediaAbsentAndUnavailable(t *testing.T) {
 	}{
 		{name: "failed login", openErr: errors.New("530 secret-code")},
 		{name: "failed listing", listErr: errors.New("secret-code")},
+		{name: "rejected LIST", listErr: &ftps.X1CError{Stage: ftps.X1CStageCommand, Reply: 550}},
+		{name: "failed to open directory", listErr: &ftps.X1CError{Stage: ftps.X1CStageCompletion, Reply: 226, Err: ftps.ErrX1CDirectory}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, _ := x1cCard(t)
 			f.openErr, f.listErr = test.openErr, test.listErr
-			s := newX1CStorage(nil, "/cache", f.open)
+			s := newX1CStorage(nil, "/", f.open)
 			storages, err := s.Storages(t.Context())
 			if !fault.HasCode(err, connectorapi.ListingRefused.Code()) || errors.Is(err, connectorapi.ErrNothingAtPath) ||
 				storages != nil || strings.Contains(err.Error(), "secret-code") {
@@ -325,7 +328,7 @@ func TestX1CStorageMediaAbsentAndUnavailable(t *testing.T) {
 }
 
 func TestX1CStorageDisabledNeverOpens(t *testing.T) {
-	for _, root := range []string{"", "cache", "/cache/", "//cache", "/..", "/cache/../private", "/a*", "/a[1]"} {
+	for _, root := range []string{"", "cache", "/cache", "/cache/", "//cache", "/..", "/cache/../private", "/a*", "/a[1]"} {
 		t.Run(root, func(t *testing.T) {
 			f, _ := x1cCard(t)
 			s := newX1CStorage(nil, root, f.open)
@@ -347,7 +350,7 @@ func TestX1CStorageDisabledNeverOpens(t *testing.T) {
 
 func TestX1CStorageUnsafePathsNeverOpen(t *testing.T) {
 	f, _ := x1cCard(t)
-	s := newX1CStorage(nil, "/cache", f.open)
+	s := newX1CStorage(nil, "/", f.open)
 	for _, p := range []string{
 		"/sdcard", "/sdcard/a", "sdcard/", "sdcard/..", "sdcard/../private", "sdcard/a/../../x", "sdcard//a", "sdcard/./a",
 		"sdcard/a\r\nDELE /x", "sdcard/a\x00", "sdcard/a\x7f", "sdcard/a\\b", "sdcard/%2e%2e/a", "sdcard/a%2Fb", "sdcard/*",
@@ -358,9 +361,13 @@ func TestX1CStorageUnsafePathsNeverOpen(t *testing.T) {
 			t.Errorf("%q: %v", p, err)
 		}
 	}
-	deep := "sdcard" + strings.Repeat("/a", x1cMaxDepth+1)
-	if _, err := s.List(t.Context(), deep); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
-		t.Errorf("deep path: %v", err)
+	for _, p := range []string{
+		"sdcard/cache", "sdcard/cache/other.gcode.3mf", "sdcard/a.gcode.3mf/b.gcode.3mf", "sdcard/project.3mf",
+		"sdcard/private.txt", "sdcard/f.gcode.3mf.bak", "sdcard/.hidden.gcode.3mf", "sdcard/.gcode.3mf",
+	} {
+		if _, err := s.List(t.Context(), p); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+			t.Errorf("%q: %v", p, err)
+		}
 	}
 	if len(f.recorded()) != 0 {
 		t.Fatalf("commands: %v", f.recorded())
@@ -369,69 +376,44 @@ func TestX1CStorageUnsafePathsNeverOpen(t *testing.T) {
 
 func TestX1CStorageRefusedEntries(t *testing.T) {
 	f, _ := x1cCard(t)
-	f.listings["/cache"] = "total 9\r\n" +
-		x1cLine("l", 1, "link -> /private") + x1cLine("p", 0, "pipe") + x1cLine("s", 0, "socket") +
-		x1cLine("-", 1, "Twin.gcode.3mf") + x1cLine("-", 1, "twin.gcode.3mf") + x1cLine("d", 1, "[dir]") +
-		x1cLine("-", 1, "bad%name") + x1cLine("-", 1, "tab	name") + x1cLine("d", 1, "..") +
-		x1cLine("-", 1, "[ok].txt") + x1cLine("-", 1, "plain")
-	s := newX1CStorage(nil, "/cache", f.open)
+	f.listings["/"] = "total 9\r\n" +
+		x1cLine("l", 1, "link.gcode.3mf -> /private") + x1cLine("p", 0, "pipe.gcode.3mf") + x1cLine("s", 0, "socket.gcode.3mf") +
+		x1cLine("-", 1, "Twin.gcode.3mf") + x1cLine("-", 1, "twin.gcode.3mf") + x1cLine("d", 1, "dir.gcode.3mf") +
+		x1cLine("-", 1, "bad%name.gcode.3mf") + x1cLine("-", 1, "tab\tname.gcode.3mf") + x1cLine("d", 1, "..") +
+		x1cLine("-", 1, "[ok].gcode.3mf") + x1cLine("-", 1, "cache/other.gcode.3mf") + x1cLine("-", 1, "plain.GCODE.3MF") +
+		x1cLine("-", 1, "dup.gcode.3mf") + x1cLine("-", 1, "dup.gcode.3mf") + x1cLine("-", 1, ".hidden.gcode.3mf") +
+		x1cLine("d", 1, "Clash.gcode.3mf") + x1cLine("-", 1, "clash.gcode.3mf")
+	s := newX1CStorage(nil, "/", f.open)
 	listing, err := s.List(t.Context(), "sdcard")
-	var names []string
-	for _, e := range listing.Entries {
-		names = append(names, e.Name)
-	}
-	if err != nil || !slices.Equal(names, []string{"plain"}) {
-		t.Fatalf("entries: %q %v", names, err)
+	if err != nil || len(listing.Entries) != 1 || listing.Entries[0].Name != "plain.GCODE.3MF" {
+		t.Fatalf("listing: %+v %v", listing, err)
 	}
 	for _, test := range []struct {
 		path    string
 		code    fault.Code
 		nothing bool
 	}{
-		{"sdcard/missing", connectorapi.ListingRefused.Code(), true},
-		{"sdcard/Plain", connectorapi.ListingRefused.Code(), true},
-		{"sdcard/plain/below", connectorapi.ListingRefused.Code(), true},
-		{"sdcard/link", connectorapi.ListingRefused.Code(), false},
-		{"sdcard/link/below", connectorapi.ListingRefused.Code(), false},
-		{"sdcard/pipe", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/missing.gcode.3mf", connectorapi.ListingRefused.Code(), true},
+		{"sdcard/plain.gcode.3mf", connectorapi.ListingRefused.Code(), true},
+		{"sdcard/dir.gcode.3mf", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/link.gcode.3mf", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/pipe.gcode.3mf", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/socket.gcode.3mf", connectorapi.ListingRefused.Code(), false},
 		{"sdcard/twin.gcode.3mf", connectorapi.ListingRefused.Code(), false},
-		{"sdcard/[dir]", connectorapi.PathNotAllowed.Code(), false},
-		{"sdcard/[ok].txt", connectorapi.PathNotAllowed.Code(), false},
+		{"sdcard/dup.gcode.3mf", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/clash.gcode.3mf", connectorapi.ListingRefused.Code(), false},
+		{"sdcard/[ok].gcode.3mf", connectorapi.PathNotAllowed.Code(), false},
 	} {
-		_, err := s.List(t.Context(), test.path)
-		if !fault.HasCode(err, test.code) || errors.Is(err, connectorapi.ErrNothingAtPath) != test.nothing {
-			t.Errorf("%q: %v", test.path, err)
+		listing, err := s.List(t.Context(), test.path)
+		if !fault.HasCode(err, test.code) || errors.Is(err, connectorapi.ErrNothingAtPath) != test.nothing ||
+			listing.Directory.Path != "" || len(listing.Entries) != 0 {
+			t.Errorf("%q: %+v %v", test.path, listing, err)
 		}
 	}
-	assertX1CNoRetrieve(t, f)
 	for _, command := range f.recorded() {
-		if command != "OPEN" && command != "CLOSE" && command != "LIST /" && command != "LIST /cache" {
-			t.Fatalf("listed past a refused entry: %v", f.recorded())
+		if command != "OPEN" && command != "CLOSE" && command != "LIST /" {
+			t.Fatalf("read past a refused entry: %v", f.recorded())
 		}
-	}
-}
-
-func TestX1CStorageRootMustBeAnExactDirectory(t *testing.T) {
-	for name, top := range map[string]string{
-		"missing":   x1cLine("d", 1, "private"),
-		"link":      x1cLine("l", 1, "cache -> /private"),
-		"file":      x1cLine("-", 1, "cache"),
-		"ambiguous": x1cLine("d", 1, "cache") + x1cLine("d", 1, "CACHE"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			f, _ := x1cCard(t)
-			f.listings["/"] = top
-			s := newX1CStorage(nil, "/cache", f.open)
-			if storages, err := s.Storages(t.Context()); !fault.HasCode(err, connectorapi.ListingRefused.Code()) || storages != nil {
-				t.Fatalf("storages: %+v %v", storages, err)
-			}
-			if _, err := s.List(t.Context(), "sdcard"); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
-				t.Fatalf("list: %v", err)
-			}
-			if slices.Contains(f.recorded(), "LIST /cache") {
-				t.Fatalf("commands: %v", f.recorded())
-			}
-		})
 	}
 }
 
@@ -441,7 +423,7 @@ func TestX1CStorageListingBounds(t *testing.T) {
 		many.WriteString(x1cLine("-", 1, fmt.Sprint(i)))
 	}
 	for i := range x1cMaxEntries {
-		wide.WriteString(x1cLine("-", 1, fmt.Sprintf("%04d%s", i, strings.Repeat("&", 150))))
+		wide.WriteString(x1cLine("-", 1, fmt.Sprintf("%04d%s.gcode.3mf", i, strings.Repeat("&", 150))))
 	}
 	for name, test := range map[string]struct {
 		listing string
@@ -457,8 +439,8 @@ func TestX1CStorageListingBounds(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, _ := x1cCard(t)
-			f.listings["/cache"] = test.listing
-			listing, err := newX1CStorage(nil, "/cache", f.open).List(t.Context(), "sdcard")
+			f.listings["/"] = test.listing
+			listing, err := newX1CStorage(nil, "/", f.open).List(t.Context(), "sdcard")
 			if !fault.HasCode(err, test.code) || len(listing.Entries) != 0 {
 				t.Fatalf("listing: %d entries, %v", len(listing.Entries), err)
 			}
@@ -470,7 +452,7 @@ func TestX1CStorageListingBounds(t *testing.T) {
 func TestX1CStorageTransportListingLimit(t *testing.T) {
 	f, _ := x1cCard(t)
 	f.listErr = &ftps.X1CError{Stage: ftps.X1CStageTransfer, Err: ftps.ErrX1CLimit}
-	_, err := newX1CStorage(nil, "/cache", f.open).List(t.Context(), "sdcard")
+	_, err := newX1CStorage(nil, "/", f.open).List(t.Context(), "sdcard")
 	if !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
 		t.Fatalf("list: %v", err)
 	}
@@ -482,7 +464,7 @@ func TestX1CStorageCancellationDisconnectAndSingleSlot(t *testing.T) {
 			f, _ := x1cCard(t)
 			f.blockList, f.entered = true, make(chan struct{}, 1)
 			done := make(chan struct{})
-			s := newX1CStorage(done, "/cache", f.open)
+			s := newX1CStorage(done, "/", f.open)
 			ctx, cancel := context.WithCancel(t.Context())
 			if end == "deadline" {
 				ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
@@ -530,7 +512,7 @@ func TestX1CStorageClosedSessionNeverOpens(t *testing.T) {
 	f, _ := x1cCard(t)
 	done := make(chan struct{})
 	close(done)
-	s := newX1CStorage(done, "/cache", f.open)
+	s := newX1CStorage(done, "/", f.open)
 	if _, err := s.Storages(t.Context()); !fault.HasCode(err, fault.PrinterSessionEnded.Code()) {
 		t.Fatalf("storages: %v", err)
 	}
@@ -570,4 +552,29 @@ func TestX1CStorageModified(t *testing.T) {
 	if got := x1cModified(ftps.UnixEntry{Month: "Xyz", Day: "1", YearOrClock: "2024"}, now); got != 0 {
 		t.Errorf("unreadable date: %d", got)
 	}
+}
+
+func TestX1CStorageRemovalInvalidatesWaitingReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, _ := x1cCard(t)
+		s := newX1CStorage(nil, "/", f.open)
+		s.media = &x1cMedia{removed: make(chan struct{})}
+		s.slot <- struct{}{} // Hold the slot until both removal and reinsertion are observed.
+		result := make(chan error, 1)
+		go func() { _, err := s.List(t.Context(), "sdcard"); result <- err }()
+		synctest.Wait()
+		expires := time.Now().Add(time.Minute)
+		s.media.observe([]byte(`{"print":{"sdcard":false}}`), false, expires)
+		if _, err := s.List(t.Context(), "sdcard"); !errors.Is(err, connectorapi.ErrNothingAtPath) {
+			t.Fatalf("absent card: %v", err)
+		}
+		s.media.observe([]byte(`{"print":{"sdcard":true}}`), false, expires)
+		<-s.slot
+		if err := <-result; !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+			t.Fatalf("request queued before removal: %v", err)
+		}
+		if got := f.recorded(); len(got) != 0 {
+			t.Fatalf("queued request reached the new card: %v", got)
+		}
+	})
 }

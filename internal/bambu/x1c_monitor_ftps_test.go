@@ -29,7 +29,6 @@ func startX1CFTPS(t *testing.T, p, ftpsServer *fakePrinter) (*X1CMonitor, *fakeF
 	delete(p.endpoint.Options, "allow_uploads")
 	d := NewX1CDriver(5 * time.Second)
 	d.readOnlyStorage = true
-	d.storageRoots = map[string]string{syntheticX1CFirmware: "/cache"}
 	d.openStorage = func(ctx context.Context, address, pin, accessCode string) (x1cReader, error) {
 		host, requested, err := net.SplitHostPort(address)
 		if err != nil || requested != x1cFTPSPort {
@@ -45,7 +44,9 @@ func TestX1CStorageBrowseAndThumbnailOverWire(t *testing.T) {
 	d, card := startX1CFTPS(t, p, p)
 	picture := x1cPNG(t)
 	archive := x1cArchive(t, map[string][]byte{"Metadata/plate_1.png": picture})
-	card.files["/cache/model.gcode.3mf"] = archive
+	card.files["/model.gcode.3mf"] = archive
+	card.files["/cache/other.gcode.3mf"] = archive
+	card.files["/private.3mf"] = archive
 
 	wireDriver, _, _, _ := startX1CWire(t, d)
 	s, err := wireDriver.Connect(t.Context(), p.endpoint, d.Baseline())
@@ -66,6 +67,11 @@ func TestX1CStorageBrowseAndThumbnailOverWire(t *testing.T) {
 		listing.Entries[0].Size != int64(len(archive)) || listing.Entries[0].Preview != nil {
 		t.Fatalf("listing: %+v %v", listing, err)
 	}
+	for _, hidden := range []string{"sdcard/cache", "sdcard/cache/other.gcode.3mf", "sdcard/private.3mf"} {
+		if _, err := files.List(t.Context(), hidden); !fault.HasCode(err, connectorapi.ListingRefused.Code()) {
+			t.Fatalf("hidden path %s: %v", hidden, err)
+		}
+	}
 	card.mu.Lock()
 	browsed := slices.Clone(card.verbs)
 	card.mu.Unlock()
@@ -83,7 +89,7 @@ func TestX1CStorageBrowseAndThumbnailOverWire(t *testing.T) {
 	if slices.ContainsFunc(card.verbs, func(verb string) bool { return !slices.Contains(readOnly, verb) }) {
 		t.Fatalf("unexpected FTP commands: %v", card.verbs)
 	}
-	if len(card.files) != 1 || !bytes.Equal(card.files["/cache/model.gcode.3mf"], archive) {
+	if len(card.files) != 3 || !bytes.Equal(card.files["/model.gcode.3mf"], archive) {
 		t.Fatal("card content changed")
 	}
 }

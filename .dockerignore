@@ -4,5 +4,7 @@
 !.env.example
 .secrets
 bin
+ui/node_modules
+ui/dist
 coverage.out
 *.test

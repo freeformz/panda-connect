@@ -1,0 +1,438 @@
+<script>
+  import { onMount } from 'svelte';
+  import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
+  import { listPrinters, listSlices, loadPreview } from './reader.js';
+
+  let { host } = $props();
+  const id = $props.id();
+  const t = (key, params) => host.t(key, params);
+  const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const errors = ['forbidden', 'disabled', 'offline', 'noCard', 'unsupported', 'unavailable', 'timeout', 'changed',
+    'listingTooLarge'];
+  const limit = 16 * 1024 * 1024;
+
+  // Preserve the user's choice and anonymous labels across empty, failed or reordered discoveries.
+  const numbers = new Map();
+  let preferredId;
+  let printers = $state.raw([]);
+  let printer = $state.raw(null);
+  let files = $state.raw([]);
+  let selected = $state.raw(null);
+  let query = $state('');
+  let sort = $state('nameAsc');
+  let status = $state('');
+  const refreshing = $derived(status === 'loadingPrinters' || status === 'loadingFiles');
+  let previewStatus = $state('');
+  let image = $state('');
+  let request;
+
+  // The camera has its own requests and state: it needs neither storage access nor a card.
+  let camera = $state(false);
+  let cameraStatus = $state('');
+  let playing = $state(false);
+  let live = $state(false);
+  let screen = $state.raw(null);
+  let metadata;
+  let playback;
+  const unplayable = ['cameraTrust', 'cameraUnsupported', 'cameraInsecure'];
+
+  const visible = $derived.by(() => {
+    const text = query.trim().normalize().toLowerCase();
+    return files.filter((file) => file.name.normalize().toLowerCase().includes(text)).sort((a, b) => {
+      if (sort === 'sizeDesc' && a.size !== b.size) return b.size - a.size;
+      if (sort === 'sizeAsc' && a.size !== b.size) return a.size - b.size;
+      return names.compare(a.name, b.name) * (sort === 'nameDesc' ? -1 : 1);
+    });
+  });
+
+  function size(bytes) {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let unit = 0;
+    while (bytes >= 1024 && unit < units.length - 1) {
+      bytes /= 1024;
+      unit++;
+    }
+    return t('fileSize', { number: Math.round(bytes * 100) / 100, unit: units[unit] });
+  }
+
+  function label(device) {
+    const name = device.name?.trim();
+    if (name && name !== device.id) return name;
+    return numbers.size === 1 ? 'X1 Carbon' : t('unnamed', { number: numbers.get(device.id) });
+  }
+
+  // A preview depends on its selection, and the selection on a fresh listing. Only one read can be current.
+  function select(file) {
+    request?.abort();
+    if (image) URL.revokeObjectURL(image);
+    image = '';
+    selected = file;
+    previewStatus = file?.size > limit ? 'tooLarge' : '';
+  }
+
+  function reset(message) {
+    select(null);
+    files = [];
+    query = '';
+    status = message;
+  }
+
+  function stopCamera() {
+    playback?.abort();
+    playback = undefined;
+    playing = false;
+    live = false;
+    cameraStatus = '';
+  }
+
+  function hideCamera() {
+    stopCamera();
+    metadata?.abort();
+    camera = false;
+  }
+
+  async function findCamera({ id }) {
+    metadata = new AbortController();
+    const { signal } = metadata;
+    try {
+      const enabled = await cameraEnabled(host, id, signal);
+      if (signal.aborted) return;
+      camera = enabled;
+      if (enabled) cameraStatus = cameraSupport();
+    } catch {
+      // No camera control without a clear yes.
+    }
+  }
+
+  // Only an explicit click reaches the camera. Nothing restarts it.
+  async function play() {
+    if (playing || !printer || !screen || document.hidden || host.signal.aborted) return;
+    stopCamera();
+    playback = new AbortController();
+    const { signal } = playback;
+    playing = true;
+    cameraStatus = 'loadingCamera';
+    try {
+      await playCamera(host, printer.id, screen, signal, (shown) => {
+        if (signal.aborted) return;
+        live = shown;
+        cameraStatus = shown ? '' : 'loadingCamera';
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      stopCamera();
+      if (error?.name !== 'AbortError') cameraStatus = error?.code ?? 'cameraFailed';
+    }
+  }
+
+  async function refresh(device) {
+    if (host.signal.aborted || (!device && refreshing)) return;
+    // Every refresh, Retry included, stops the camera on purpose: the printer is revalidated before another Play.
+    hideCamera();
+    reset(device ? 'loadingFiles' : 'loadingPrinters');
+    printer = device;
+    request = new AbortController();
+    const { signal } = request;
+    try {
+      if (!device) {
+        printers = [];
+        const result = await listPrinters(host, signal);
+        if (signal.aborted) return;
+        for (const { id } of result) {
+          if (!numbers.has(id)) numbers.set(id, numbers.size + 1);
+        }
+        printers = result;
+        printer = preferredId ? result.find((item) => item.id === preferredId)
+          : result.find((item) => item.connected) ?? result[0];
+      }
+      if (!printer) {
+        status = printers.length ? 'missingPrinter' : 'noPrinters';
+        return;
+      }
+      preferredId = printer.id;
+      findCamera(printer);
+      status = 'loadingFiles';
+      const result = await listSlices(host, printer, signal);
+      if (signal.aborted) return;
+      request = undefined;
+      files = result;
+      status = files.length ? '' : 'empty';
+      select(visible[0]);
+    } catch (error) {
+      if (!signal.aborted) reset(errors.includes(error?.code) ? error.code : 'unavailable');
+    }
+  }
+
+  async function preview() {
+    if (!selected || previewStatus || image || host.signal.aborted) return;
+    request = new AbortController();
+    const { signal } = request;
+    previewStatus = 'loadingPreview';
+    try {
+      const blob = await loadPreview(host, printer, selected, signal);
+      if (signal.aborted) return;
+      image = URL.createObjectURL(blob);
+      previewStatus = '';
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error?.code === 'noPreview' || error?.code === 'tooLarge') previewStatus = error.code;
+      else reset(errors.includes(error?.code) ? error.code : 'unavailable');
+    }
+  }
+
+  function search(event) {
+    query = event.currentTarget.value;
+    if (!visible.includes(selected)) select(visible[0]);
+  }
+
+  onMount(() => {
+    function dispose() {
+      hideCamera();
+      reset('');
+      printer = null;
+      printers = [];
+      preferredId = undefined;
+      numbers.clear();
+    }
+    if (host.signal.aborted) return dispose();
+    host.signal.addEventListener('abort', dispose, { once: true });
+    refresh();
+    return () => {
+      host.signal.removeEventListener('abort', dispose);
+      dispose();
+    };
+  });
+</script>
+
+<div class="browser">
+  <header>
+    <div class="title">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 21V9l6-7h7a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1Z M10 7v2m3-4v4m3-4v4" />
+      </svg>
+      <h1>{t('title')}</h1>
+      <span class="badge">{t('readOnly')}</span>
+    </div>
+    <div class="controls">
+      {#if printers.length > 1 || (printers.length && !printer)}
+        <select aria-label={t('printer')} onchange={(event) => refresh(printers[event.currentTarget.value])}>
+          {#if !printer}
+            <option value="" disabled selected>{t('choosePrinter')}</option>
+          {/if}
+          {#each printers as device, i}
+            <option value={i} selected={device === printer}>{label(device)}</option>
+          {/each}
+        </select>
+      {:else if printer}
+        <bdi>{label(printer)}</bdi>
+      {/if}
+      <button type="button" disabled={refreshing} onclick={() => refresh()}>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M21 4v6h-6m6 0a9 9 0 1 0-2 8" />
+        </svg>
+        {t('refresh')}
+      </button>
+    </div>
+  </header>
+
+  {#if camera}
+    <section class="panel camera" aria-label={t('camera')}>
+      <div class="bar">
+        <h2>{t('camera')}</h2>
+        {#if playing || !unplayable.includes(cameraStatus)}
+          <button type="button" onclick={() => (playing ? stopCamera() : play())}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d={playing ? 'M6 6h12v12H6Z' : 'M7 4l13 8-13 8Z'} />
+            </svg>
+            {t(playing ? 'cameraStop' : 'cameraPlay')}
+          </button>
+        {/if}
+      </div>
+      <p role="status">{cameraStatus ? t(cameraStatus) : ''}</p>
+      <div class="screen" role="img" aria-label={t('cameraAlt')} hidden={!live}>
+        <canvas bind:this={screen} width="0" height="0"></canvas>
+      </div>
+    </section>
+  {/if}
+
+  {#if status}
+    <div class="notice panel">
+      <p role="status">{t(status)}</p>
+      {#if errors.includes(status)}
+        <button type="button" onclick={() => refresh()}>{t('retry')}</button>
+      {/if}
+    </div>
+  {:else if files.length}
+    <div class="columns">
+      <section class="panel" aria-label={t('root')}>
+        <div class="tools">
+          <div class="summary">
+            <h2>{t('root')}</h2>
+            <span role="status">{t(visible.length === files.length ? 'count' : 'matches', {
+              count: visible.length, total: files.length,
+            })}</span>
+          </div>
+          <div class="filters">
+            <input type="search" aria-label={t('search')} placeholder={t('search')} value={query} oninput={search} />
+            <select aria-label={t('sort')} bind:value={sort}>
+              {#each ['nameAsc', 'nameDesc', 'sizeDesc', 'sizeAsc'] as key}
+                <option value={key}>{t(key)}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+        {#if visible.length}
+          <div class="list" role="radiogroup" aria-label={t('files')}>
+            {#each visible as file (file.path)}
+              <label class:current={selected === file}>
+                <input type="radio" name={id} checked={selected === file} onchange={() => select(file)} />
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 2 2 7l10 5 10-5L12 2ZM2 12l10 5 10-5M2 17l10 5 10-5" />
+                </svg>
+                <bdi>{file.name}</bdi>
+                <span>{size(file.size)}</span>
+              </label>
+            {/each}
+          </div>
+        {:else}
+          <p class="notice" role="status">{t('noMatches')}</p>
+        {/if}
+      </section>
+
+      {#if selected}
+        <section class="panel detail" aria-label={t('details')}>
+          <h2><bdi>{selected.name}</bdi></h2>
+          <p>{size(selected.size)}</p>
+          <div class="preview" aria-live="polite">
+            {#if image}
+              {#key image}
+                <img src={image} alt={t('previewAlt', { name: selected.name })}
+                  onerror={(event) => {
+                    if (event.currentTarget.src === image) {
+                      select(selected);
+                      previewStatus = 'noPreview';
+                    }
+                  }} />
+              {/key}
+            {:else if previewStatus}
+              <p>{t(previewStatus)}</p>
+            {:else}
+              <button type="button" class="primary" onclick={preview} aria-describedby="{id}-cost">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m4 19 5-5 3 3 5-6 4 4" />
+                </svg>
+                {t('preview')}
+              </button>
+              <p id="{id}-cost">{t('cost')}</p>
+            {/if}
+          </div>
+        </section>
+      {/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .browser {
+    container-type: inline-size;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: clamp(.75rem, 1.5vw, 1.75rem);
+    color: var(--foreground, CanvasText);
+    font-size: .9375rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    --line: 1px solid var(--border, #8886);
+  }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 1.5rem; font-weight: 700; }
+  h2 { font-size: 1rem; font-weight: 650; }
+  header, .title, .controls, .summary, .filters, button {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+  }
+  header, .summary { justify-content: space-between; flex-wrap: wrap; }
+  header { margin-bottom: 1rem; }
+  .title { flex-wrap: wrap; }
+  svg { width: 1.2rem; height: 1.2rem; fill: none; stroke: currentColor; stroke-width: 1.75;
+    stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .title svg { width: 1.75rem; height: 1.75rem; }
+  .badge { padding: .15rem .5rem; border-radius: .4rem; font-size: .8rem; font-weight: 600;
+    background: var(--card, Canvas); border: var(--line); }
+  .controls { max-width: 100%; min-width: 0; }
+  .controls :is(select, bdi) { max-width: 20rem; }
+  button, select, input[type=search] {
+    box-sizing: border-box;
+    min-height: 2.65rem;
+    min-width: 0;
+    font: inherit;
+    color: inherit;
+    background: var(--card, Canvas);
+    border: 1px solid var(--input, #888);
+    border-radius: .5rem;
+    padding: .45rem .7rem;
+  }
+  button, select, label { cursor: pointer; }
+  button { flex: none; justify-content: center; font-weight: 600; }
+  button:disabled { cursor: default; opacity: .65; }
+  button:enabled:hover { background: var(--secondary-hovered, #8882); }
+  button.primary { background: var(--primary-fill, #fa6831); color: var(--primary-foreground, #111);
+    border-color: transparent; padding-inline: 1.25rem; }
+  button.primary:hover { background: var(--primary-hovered, #ff7b4a); }
+  :is(button, select, input):focus-visible, label:has(:focus-visible) {
+    outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px;
+  }
+  .columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
+  .panel { background: var(--card, Canvas); border: var(--line); border-radius: .8rem; min-width: 0; }
+  .columns > :only-child { grid-column: 1 / -1; }
+  .tools, .detail { padding: 1rem; }
+  .summary { margin-bottom: .75rem; }
+  .summary span, .detail > p, label span, .preview p { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .filters input { flex: 1 1 12rem; }
+  .filters select { flex: 0 0 auto; }
+  .list { max-height: 60dvh; overflow: auto; border-top: var(--line); border-radius: 0 0 .75rem .75rem; }
+  label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .7rem; align-items: center;
+    padding: .85rem 1rem; position: relative; }
+  label + label { border-top: var(--line); }
+  label:hover { background: var(--accent, #8882); }
+  label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  label:has(:focus-visible) { outline-offset: -3px; }
+  label bdi { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  label span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  label.current { background: var(--selected, #4e81f82b); color: var(--selected-foreground, inherit);
+    box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
+  label.current span { color: inherit; }
+  .camera { margin-bottom: 1rem; padding: .6rem 1rem; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
+  .camera p { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .camera p:not(:empty) { margin-top: .5rem; }
+  .screen { margin-top: .6rem; border-radius: .55rem; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: auto; max-height: 50dvh; object-fit: contain; }
+  .detail h2 { white-space: pre-wrap; margin-bottom: .25rem; }
+  .notice, .preview { display: grid; place-items: center; align-content: center; text-align: center;
+    padding: 1.5rem 1rem; min-height: 10rem; gap: .9rem; }
+  .notice p { max-width: 48ch; }
+  .preview { background: var(--surface, #8881); border-radius: .55rem; margin-top: 1rem; min-height: 14rem; }
+  .preview p { max-width: 34ch; text-wrap: pretty; }
+  .preview img { width: 100%; max-height: 48dvh; object-fit: contain; }
+  @container (width < 48rem) {
+    .columns { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+    .list { max-height: clamp(9rem, 30dvh, 18rem); }
+    .preview { min-height: 8rem; padding-block: 1rem; }
+    .preview img { max-height: 22dvh; }
+    canvas { max-height: 35dvh; }
+  }
+  @container (width < 32rem) {
+    .controls { width: 100%; justify-content: space-between; }
+    .controls select { flex: 1; }
+    .filters { flex-wrap: wrap; gap: .45rem; }
+    .filters input { flex-basis: 9rem; font-size: 1rem; }
+    .filters select { flex: 1 1 auto; }
+    .tools, .detail, label { padding: .75rem; }
+    .camera { padding: .5rem .75rem; }
+  }
+</style>

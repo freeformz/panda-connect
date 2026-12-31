@@ -1,0 +1,45 @@
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { compile } from 'svelte/compiler';
+
+const dist = new URL('./dist/ui/', import.meta.url);
+const source = (path) => new URL(path, import.meta.url);
+
+// Connect beta.4 versions the entry URL, but relative imports don't inherit its query string.
+function versionImport(code, file, contents) {
+  const specifier = `from './${file}'`;
+  const parts = code.split(specifier);
+  if (parts.length !== 2) throw new Error(`Expected one import ${specifier}`);
+  const version = createHash('sha256').update(contents).digest('hex');
+  return parts.join(`from './${file}?v=${version}'`);
+}
+
+async function compileSvelte(file) {
+  const { js, warnings } = compile(await readFile(source(file), 'utf8'), {
+    filename: file,
+    generate: 'client',
+    css: 'injected',
+  });
+  if (warnings.length) throw new Error(warnings.map((warning) => warning.toString()).join('\n'));
+  return js.code;
+}
+
+const pageSource = await compileSvelte('Page.svelte');
+const cameraViewSource = await compileSvelte('camera-view.svelte');
+const reader = await readFile(source('reader.js'));
+const camera = await readFile(source('camera.js'));
+const page = versionImport(versionImport(pageSource, 'reader.js', reader), 'camera.js', camera);
+const cameraView = versionImport(cameraViewSource, 'camera.js', camera);
+const index = versionImport(versionImport(await readFile(source('index.js'), 'utf8'), 'page.js', page),
+  'camera-view.js', cameraView);
+
+await rm(dist, { recursive: true, force: true });
+await mkdir(new URL('locales/', dist), { recursive: true });
+await writeFile(new URL('reader.js', dist), reader);
+await writeFile(new URL('camera.js', dist), camera);
+await writeFile(new URL('page.js', dist), page);
+await writeFile(new URL('camera-view.js', dist), cameraView);
+await writeFile(new URL('index.js', dist), index);
+for (const file of ['locales/en.json', 'locales/de.json']) {
+  await copyFile(source(file), new URL(file, dist));
+}

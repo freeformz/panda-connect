@@ -1,18 +1,16 @@
-// Command panda-connect-module serves read-only Bambu Lab X1 Carbon monitoring
-// as a Prusa Connect out-of-process driver module over sdk/driverwire.
+// Command panda-connect-module serves read-only Bambu Lab X1 Carbon monitoring as a Prusa Connect out-of-process driver
+// module over sdk/driverwire, with an opt-in camera live view over sdk/routesapi.
 package main
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
-	"github.com/prusa3d/prusa-connect/sdk/driverwire"
-	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
+	"github.com/prusa3d/prusa-connect/sdk/wire"
 	"github.com/skaronator/panda-connect/internal/bambu"
 )
 
@@ -26,13 +24,24 @@ func main() {
 	}
 }
 
+// run writes the handshake on standard output and serves the host on standard input and output.
 func run(ctx context.Context, log *slog.Logger) error {
-	return driverwire.Run(ctx, driverwire.Options{
-		Name:    bambu.X1CModuleName,
-		Version: bambu.X1CModuleVersion,
-		Logger:  log,
-		Build: func(settings json.RawMessage, _ wirerpc.Grants, logger *slog.Logger) (connectorapi.Driver, error) {
-			return bambu.NewX1C(connectorapi.Spec{Config: settings, Logger: logger})
-		},
-	})
+	line, err := wire.Handshake{
+		Protocol: wire.ProtocolMajor, MinMinor: wire.MinMinor, MaxMinor: wire.MaxMinor, Address: wire.StdioAddress,
+	}.Line()
+	if err != nil {
+		return fmt.Errorf("render the handshake: %w", err)
+	}
+	if _, err = os.Stdout.WriteString(line); err != nil {
+		return fmt.Errorf("write the handshake: %w", err)
+	}
+	return serve(ctx, stdio{}, bambu.NewX1CCameras(nil), log)
 }
+
+// stdio is the channel to the host: what it writes arrives on standard input, and what the module writes leaves on
+// standard output.
+type stdio struct{}
+
+func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
+func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
+func (stdio) Close() error                { return os.Stdin.Close() }
