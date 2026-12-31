@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.4.0
+version: 0.5.0
 license: AGPL-3.0-only
 contract_major: 1
 require:
@@ -8,6 +8,8 @@ require:
   core-driver.state: "*"
   core-driver.capabilities: "*"
   core-driver.ended: "*"
+  core-driver.content: "*"
+  core-driver.progress: "*"
   core-access.check: "*"
   core-camera.accept: "*"
   core-device.get: "*"
@@ -30,6 +32,12 @@ options:
     summary: >-
       Browse root .gcode.3mf files read-only on pinned X1 Carbon firmware 01.12.01.00. Stock host beta.4
       advertises the file reads on every session regardless of this setting.
+  - key: allow_uploads
+    type: bool
+    default: "false"
+    summary: >-
+      Allow experimental SD card uploads without printing. Requires read_only_storage, a pinned X1 Carbon on
+      firmware 01.12.01.00, a private IPv4 endpoint and a host profile granting file upload.
   - key: live_camera
     type: bool
     default: "false"
@@ -45,7 +53,7 @@ options:
 platforms:
   - linux_arm64
 title: Panda Connect (X1 Carbon)
-summary: Monitor Bambu Lab X1 Carbon printers locally and browse SD card slices with optional read-only file previews.
+summary: Monitor X1 Carbon printers locally with optional live video, SD card browsing and upload-only transfers.
 issue_tracker: https://github.com/skaronator/panda-connect/issues
 lifecycle: experimental
 camera_types:
@@ -200,7 +208,7 @@ driver:
           to: FINISHED
         - from: UNKNOWN
           to: ERROR
-  # This and the dialect are the ceiling, not what a session grants: the driver adds the two file reads only to a session
+  # This and the dialect are the ceiling, not what a session grants: the driver adds file reads and uploads only to a session
   # that may browse storage. Stock host beta.4 still advertises them for every session
   # (https://github.com/prusa3d/prusa-connect/issues/247).
   baseline:
@@ -215,3 +223,5 @@ driver:
       kind: string
       has_limit: true
       limit: 1024
+    core.feature.file_upload:
+      flag: true

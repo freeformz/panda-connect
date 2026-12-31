@@ -22,8 +22,8 @@ const (
 	x1cMaxReplyBytes   = 768 << 10 // JSON with base64, leaving room in the 1 MiB wire frame.
 )
 
-// x1cReader is the whole printer surface X1C storage may use. Paths are absolute printer paths. List returns the Unix
-// LIST records of one directory and Retrieve the bytes of one file. Both return at most limit bytes, cutting or
+// x1cReader is the printer surface for browsing and verification. Paths are absolute. List returns Unix LIST records
+// for one directory and Retrieve the bytes of one file. Both return at most limit bytes, cutting or
 // refusing a longer source. Close must be safe to call while List or Retrieve is running and must unblock them.
 type x1cReader interface {
 	List(path string, limit int64) ([]byte, error)
@@ -34,58 +34,162 @@ type x1cReader interface {
 // Only explicit confirmation from the printer means no card is inserted, never an FTPS error or empty LIST.
 var errX1CMediaAbsent = errors.New("x1c storage media is absent")
 
-// x1cMedia tracks the last negative report for this connection. True and unknown both require an FTPS probe.
+// x1cMedia tracks card reports and the safe state for uploads. True and unknown both need an FTPS probe for reads.
 // A stale negative can no longer confirm absence, but an empty LIST cannot establish that a card returned either.
 // Closing removed invalidates pending and active reads even if a new card arrives before the readers wake up.
 type x1cMedia struct {
-	mu          sync.Mutex
-	absentUntil time.Time
-	removed     chan struct{}
+	mu           sync.Mutex
+	absentUntil  time.Time
+	presentUntil time.Time
+	removed      chan struct{}
+	unsafe       chan struct{}
+	state        string
 }
 
 // observe receives only accepted status reports. Omitted deltas neither clear nor refresh an earlier report.
 func (m *x1cMedia) observe(frame []byte, full bool, expires time.Time) {
-	// Match Standard's last print object (never merge duplicate objects), then require the exact field name.
+	card, ok, valid := x1cMediaCard(frame)
+	if !valid || (!ok && !full) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.observeCardLocked(card, ok, expires)
+}
+
+// observeReport updates card and state under one lock, so upload readiness never observes a mixed telemetry frame.
+func (m *x1cMedia) observeReport(frame []byte, full bool, expires time.Time, state []byte) {
+	card, ok, valid := x1cMediaCard(frame)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if valid && (ok || full) {
+		m.observeCardLocked(card, ok, expires)
+	} else if full && !valid {
+		m.observeCardLocked(nil, false, expires)
+	}
+	var next string
+	if json.Unmarshal(state, &next) == nil {
+		m.state = next
+		if next != "IDLE" && next != "FINISHED" {
+			m.signalUnsafeLocked()
+		}
+	}
+}
+
+func x1cMediaCard(frame []byte) (json.RawMessage, bool, bool) {
 	var envelope struct {
 		Print json.RawMessage `json:"print"`
 	}
+	if json.Unmarshal(frame, &envelope) != nil || len(envelope.Print) == 0 {
+		return nil, false, false
+	}
 	var report map[string]json.RawMessage
-	if json.Unmarshal(frame, &envelope) != nil || json.Unmarshal(envelope.Print, &report) != nil {
-		return
+	if json.Unmarshal(envelope.Print, &report) != nil {
+		return nil, false, false
 	}
 	card, ok := report["sdcard"]
-	if !full && !ok {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if string(card) != "false" {
-		m.absentUntil = time.Time{}
-		return
-	}
-	if m.absentUntil.IsZero() {
-		close(m.removed)
-		m.removed = make(chan struct{})
-	}
-	m.absentUntil = expires
+	return card, ok, true
 }
 
-func (m *x1cMedia) snapshot() (removed <-chan struct{}, absentUntil time.Time) {
+func (m *x1cMedia) observeCardLocked(card json.RawMessage, ok bool, expires time.Time) {
+	if !ok || (string(card) != "true" && string(card) != "false") {
+		m.presentUntil, m.absentUntil = time.Time{}, time.Time{}
+		m.signalUnsafeLocked()
+		return
+	}
+	if string(card) == "false" {
+		m.presentUntil = time.Time{}
+		if m.absentUntil.IsZero() {
+			if m.removed == nil {
+				m.removed = make(chan struct{})
+			}
+			close(m.removed)
+			m.removed = make(chan struct{})
+		}
+		m.absentUntil = expires
+		m.signalUnsafeLocked()
+		return
+	}
+	// A new positive after a gap cannot revive an upload started under the previous report.
+	if !m.presentUntil.IsZero() && !m.presentUntil.After(time.Now()) {
+		m.signalUnsafeLocked()
+	}
+	m.absentUntil = time.Time{}
+	m.presentUntil = expires
+}
+
+func (m *x1cMedia) signalUnsafeLocked() {
+	if m.unsafe != nil {
+		close(m.unsafe)
+		m.unsafe = nil
+	}
+}
+
+func (m *x1cMedia) invalidate() {
 	if m == nil {
-		return nil, time.Time{}
+		return
+	}
+	m.mu.Lock()
+	m.signalUnsafeLocked()
+	m.mu.Unlock()
+}
+
+func (m *x1cMedia) refreshNeeded() bool {
+	if m == nil {
+		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.removed, m.absentUntil
+	return (m.state == "IDLE" || m.state == "FINISHED") && m.absentUntil.IsZero() &&
+		!m.presentUntil.IsZero() && !m.presentUntil.After(time.Now())
 }
 
-// x1cStorage is the read-only Filesystem of one X1C session. It holds no listing or preview cache.
+func (m *x1cMedia) uploadReady() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	return (m.state == "IDLE" || m.state == "FINISHED") && m.absentUntil.IsZero() && m.presentUntil.After(now)
+}
+
+func (m *x1cMedia) snapshot() (removed <-chan struct{}, absentUntil, presentUntil time.Time) {
+	if m == nil {
+		return nil, time.Time{}, time.Time{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.removed, m.absentUntil, m.presentUntil
+}
+
+func (m *x1cMedia) unsafeSignal() <-chan struct{} {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unsafe == nil {
+		m.unsafe = make(chan struct{})
+	}
+	return m.unsafe
+}
+
+// x1cStorage is the Filesystem of one X1C session. Files remain individually read-only; an eligible upload opt-in makes
+// only the storage mount and directory writable.
 type x1cStorage struct {
 	done    <-chan struct{}
 	enabled bool
 	media   *x1cMedia
 	open    func(context.Context) (x1cReader, error)
 	slot    chan struct{}
+
+	// Uploads are an independent opt-in from read-only browsing.
+	uploadOptIn   bool
+	scope         context.Context
+	refreshUpload func(context.Context) error
+	refreshMu     sync.Mutex
+	refreshedAt   time.Time
 }
 
 var _ connectorapi.Filesystem = (*x1cStorage)(nil)
@@ -97,6 +201,50 @@ func newX1CStorage(done <-chan struct{}, root string, open func(context.Context)
 	return &x1cStorage{done: done, enabled: root == "/", open: open, slot: make(chan struct{}, 1)}
 }
 
+// uploadReady is the final gate for an X1C write. A positive sdcard report must still be fresh; omitted deltas do not
+// renew it. The transaction rechecks this method before each stage as well.
+func (s *x1cStorage) uploadReady() bool {
+	if s == nil || !s.enabled || !s.uploadOptIn || s.media == nil || !s.media.uploadReady() {
+		return false
+	}
+	if s.scope != nil && s.scope.Err() != nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	return true
+}
+
+func (s *x1cStorage) uploadRefreshNeeded() bool {
+	return s != nil && s.uploadOptIn && s.media != nil && (s.scope == nil || s.scope.Err() == nil) && s.media.refreshNeeded()
+}
+
+func (s *x1cStorage) refreshUploadIfNeeded(ctx context.Context) error {
+	if !s.uploadRefreshNeeded() || s.refreshUpload == nil {
+		return nil
+	}
+	s.refreshMu.Lock()
+	if time.Since(s.refreshedAt) < time.Second {
+		s.refreshMu.Unlock()
+		return nil
+	}
+	s.refreshedAt = time.Now()
+	s.refreshMu.Unlock()
+	return s.refreshUpload(ctx)
+}
+
+// uploadInvalidated is the current media/state generation. The media mutex rotates it synchronously on every unsafe
+// report or state transition, so a transaction waiting on this channel cannot miss an invalidation.
+func (s *x1cStorage) uploadInvalidated() <-chan struct{} {
+	if s == nil || s.media == nil {
+		return nil
+	}
+	return s.media.unsafeSignal()
+}
+
 // Storages probes the verified root. It reports none without error only when disabled or the card is confirmed absent.
 func (s *x1cStorage) Storages(ctx context.Context) ([]connectorapi.Storage, error) {
 	if err := ctx.Err(); err != nil {
@@ -105,6 +253,9 @@ func (s *x1cStorage) Storages(ctx context.Context) ([]connectorapi.Storage, erro
 	none := []connectorapi.Storage{}
 	if !s.enabled {
 		return none, nil
+	}
+	if err := s.refreshUploadIfNeeded(ctx); err != nil {
+		return nil, err
 	}
 	err := s.operate(ctx, func(r x1cReader, _ func() error) error {
 		_, err := x1cListRoot(r)
@@ -117,7 +268,7 @@ func (s *x1cStorage) Storages(ctx context.Context) ([]connectorapi.Storage, erro
 		return nil, err
 	}
 	return []connectorapi.Storage{{
-		Mountpoint: "/" + storageName, Name: storageName, Type: "Bambu local storage", ReadOnly: true,
+		Mountpoint: "/" + storageName, Name: storageName, Type: "Bambu local storage", ReadOnly: !s.uploadReady(),
 	}}, nil
 }
 
@@ -135,7 +286,7 @@ func (s *x1cStorage) List(ctx context.Context, p string) (connectorapi.Listing, 
 		}
 		listing := connectorapi.Listing{Directory: connectorapi.File{Folder: true, ReadOnly: true}}
 		if len(storages) > 0 {
-			listing.Entries = []connectorapi.File{{Path: storageName, Name: storageName, Folder: true, ReadOnly: true}}
+			listing.Entries = []connectorapi.File{{Path: storageName, Name: storageName, Folder: true, ReadOnly: !s.uploadReady()}}
 		}
 		return listing, nil
 	}
@@ -156,6 +307,9 @@ func (s *x1cStorage) List(ctx context.Context, p string) (connectorapi.Listing, 
 	var listing connectorapi.Listing
 	err = s.operate(ctx, func(r x1cReader, interrupted func() error) error {
 		listing, err = x1cList(r, p, name, interrupted)
+		if err == nil && name == "" {
+			listing.Directory.ReadOnly = !s.uploadReady()
+		}
 		return err
 	})
 	if errors.Is(err, errX1CMediaAbsent) {
@@ -172,7 +326,7 @@ func (s *x1cStorage) List(ctx context.Context, p string) (connectorapi.Listing, 
 func (s *x1cStorage) operate(caller context.Context, fn func(x1cReader, func() error) error) error {
 	ctx, cancel := context.WithTimeout(caller, ftps.X1COperationTimeout)
 	defer cancel()
-	removed, _ := s.media.snapshot()
+	removed, _, _ := s.media.snapshot()
 	// interrupted is why the operation must not answer, if it must not.
 	interrupted := func() error {
 		if err := caller.Err(); err != nil {
@@ -183,7 +337,7 @@ func (s *x1cStorage) operate(caller context.Context, fn func(x1cReader, func() e
 			return fault.PrinterSessionEnded.New("printer disconnected")
 		default:
 		}
-		current, absentUntil := s.media.snapshot()
+		current, absentUntil, _ := s.media.snapshot()
 		if !absentUntil.IsZero() {
 			if time.Now().Before(absentUntil) {
 				return errX1CMediaAbsent
@@ -337,9 +491,13 @@ func x1cFile(p string, e ftps.UnixEntry) connectorapi.File {
 }
 
 func x1cListRoot(r x1cReader) ([]ftps.UnixEntry, error) {
-	data, err := r.List("/", x1cMaxListingBytes+1)
+	return x1cListRootLimit(r, x1cMaxListingBytes)
+}
+
+func x1cListRootLimit(r x1cReader, limit int64) ([]ftps.UnixEntry, error) {
+	data, err := r.List("/", limit+1)
 	// A reader either cuts a longer listing or refuses it.
-	if errors.Is(err, ftps.ErrX1CLimit) || (err == nil && len(data) > x1cMaxListingBytes) {
+	if errors.Is(err, ftps.ErrX1CLimit) || (err == nil && int64(len(data)) > limit) {
 		return nil, x1cRefused("directory listing is too large")
 	}
 	if err != nil {

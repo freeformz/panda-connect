@@ -251,7 +251,14 @@ func (s *Session) run() {
 				s.observeControl(patches, received.at)
 			}
 			if s.x1cMedia != nil {
-				s.x1cMedia.observe(frame, full, received.at.Add(s.staleAfter))
+				var state []byte
+				for _, next := range patches {
+					if next.Path == "/state" {
+						state = next.Value
+						break
+					}
+				}
+				s.x1cMedia.observeReport(frame, full, received.at.Add(s.staleAfter), state)
 			}
 			stale.Reset(s.staleAfter)
 			if full {

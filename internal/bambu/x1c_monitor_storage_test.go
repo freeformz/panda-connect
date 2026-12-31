@@ -95,6 +95,104 @@ func TestX1CStorageContract(t *testing.T) {
 	})
 }
 
+func TestX1CUploadEligibilityChecksProfileAndAddress(t *testing.T) {
+	d := NewX1CDriver(time.Second)
+	d.readOnlyStorage, d.allowUploads = true, true
+	options := map[string]string{"tls_fingerprint": strings.Repeat("a", 64)}
+	profile := connectorapi.Set{connectorapi.VerbFileUpload: {Flag: true}}
+	if !d.uploadEligible(connectorapi.NewFirmwareLabel(syntheticX1CFirmware), "127.0.0.1:8883", options, profile) {
+		t.Fatal("accepted eligibility was rejected")
+	}
+	firmware := connectorapi.NewFirmwareLabel(syntheticX1CFirmware)
+	const address = "192.168.10.20:8883"
+	if !d.uploadEligible(firmware, address, options, profile) {
+		t.Fatal("private IPv4 endpoint was rejected")
+	}
+	if d.uploadEligible(firmware, address, options, nil) || d.uploadEligible(firmware, address, nil, profile) ||
+		d.uploadEligible(connectorapi.NewFirmwareLabel("01.12.01.01"), address, options, profile) {
+		t.Fatal("upload allowed without a profile grant, pin or verified firmware")
+	}
+	d.readOnlyStorage = false
+	if d.uploadEligible(firmware, address, options, profile) {
+		t.Fatal("upload allowed with storage disabled")
+	}
+	d.readOnlyStorage = true
+	for name, address := range map[string]string{
+		"hostname": "printer.local:8883", "mapped IPv6": "[::ffff:127.0.0.1]:8883", "public": "203.0.113.12:8883",
+	} {
+		if d.uploadEligible(connectorapi.NewFirmwareLabel(syntheticX1CFirmware), address, options, profile) {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	profile[connectorapi.VerbFileUploadSequential] = connectorapi.Value{Flag: true}
+	if d.uploadEligible(connectorapi.NewFirmwareLabel(syntheticX1CFirmware), "127.0.0.1:8883", options, profile) {
+		t.Fatal("sequential profile accepted")
+	}
+}
+
+func TestX1CUploadGateRequiresModuleOptIn(t *testing.T) {
+	card := &fakeX1CCard{}
+	p := x1cFake(t, "x1c-finish.synthetic.json")
+	d := syntheticX1CStorage(card)
+	d.allowUploads = true
+	wireDriver, _, _, _ := startX1CWire(t, d)
+	s, err := wireDriver.Connect(t.Context(), p.endpoint, X1CBaseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, ok := s.(connectorapi.Transfers); !ok {
+		t.Fatal("eligible upload session exposes no Transfers")
+	}
+	caps, _ := s.Capabilities()
+	if !caps.Has(connectorapi.VerbFileUpload) {
+		t.Fatalf("eligible session lacks upload capability: %v", caps)
+	}
+	files, ok := s.(connectorapi.Filesystem)
+	if !ok {
+		t.Fatal("eligible upload session lacks Filesystem")
+	}
+	mounts, err := files.Storages(t.Context())
+	if err != nil || len(mounts) != 1 || mounts[0].ReadOnly {
+		t.Fatalf("eligible mount is not writable: %+v %v", mounts, err)
+	}
+	listing, err := files.List(t.Context(), "sdcard")
+	if err != nil || listing.Directory.ReadOnly {
+		t.Fatalf("eligible directory is not writable: %+v %v", listing, err)
+	}
+
+	running := x1cFake(t, "x1c-running.synthetic.json")
+	dRunning := syntheticX1CStorage(&fakeX1CCard{})
+	dRunning.allowUploads = true
+	wireRunning, _, _, _ := startX1CWire(t, dRunning)
+	sRunning, err := wireRunning.Connect(t.Context(), running.endpoint, X1CBaseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sRunning.Close()
+	runningFiles := sRunning.(connectorapi.Filesystem)
+	runningMounts, err := runningFiles.Storages(t.Context())
+	if err != nil || len(runningMounts) != 1 || !runningMounts[0].ReadOnly {
+		t.Fatalf("running mount unexpectedly writable: %+v %v", runningMounts, err)
+	}
+
+	up := connectorapi.Upload{Path: "sdcard/example.gcode.3mf", Content: x1cUploadContent{body: []byte("unread")}}
+	if err := sRunning.(connectorapi.Transfers).Send(t.Context(), up); !fault.HasCode(err, connectorapi.TransferRefused.Code()) {
+		t.Fatalf("running session should return a registered refusal: %v", err)
+	}
+
+	d2 := syntheticX1CStorage(&fakeX1CCard{})
+	wireDriver2, _, _, _ := startX1CWire(t, d2)
+	s2, err := wireDriver2.Connect(t.Context(), p.endpoint, X1CBaseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if _, ok := s2.(connectorapi.Transfers); ok {
+		t.Fatal("module-default session exposes Transfers")
+	}
+}
+
 func TestX1CBaselineNamesReadsWhateverTheSettings(t *testing.T) {
 	for name, test := range map[string]struct{ optIn, verified bool }{
 		"neither":        {false, false},
@@ -361,7 +459,7 @@ func TestX1CStorageOptInConfig(t *testing.T) {
 			t.Fatalf("%s: read_only_storage = %t", raw, got)
 		}
 	}
-	for _, raw := range []string{`{"read_only_storage":"true"}`, `{"read_only_storage":1}`} {
+	for _, raw := range []string{`{"read_only_storage":"true"}`, `{"read_only_storage":1}`, `{"allow_uploads":"true"}`} {
 		if _, err := NewX1C(connectorapi.Spec{Config: json.RawMessage(raw)}); !fault.HasCode(err, InvalidConfig.Code()) {
 			t.Fatalf("accepted %s: %v", raw, err)
 		}

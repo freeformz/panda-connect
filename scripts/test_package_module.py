@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = "panda-connect_linux_arm64"
 MANIFEST = (ROOT / "cmd/panda-connect-module/module.yaml").read_text()
 VERSION = re.search(r"^version:\s*(\S+)$", MANIFEST, re.MULTILINE)[1]
-UI = ["ui/index.js", "ui/page.js", "ui/camera-view.js", "ui/reader.js", "ui/camera.js", "ui/locales/en.json", "ui/locales/de.json"]
+UI = ["ui/index.js", "ui/page.js", "ui/camera-view.js", "ui/reader.js", "ui/upload.js", "ui/camera.js", "ui/locales/en.json", "ui/locales/de.json"]
 
 
 class PackageModuleTest(unittest.TestCase):
@@ -50,7 +50,8 @@ class PackageModuleTest(unittest.TestCase):
         # Stock beta.4 versions the entry URL only. Its relative imports need their own cache keys on upgrade.
         ui = self.release / "ui"
         for parent, child in [("index.js", "page.js"), ("index.js", "camera-view.js"),
-                              ("page.js", "reader.js"), ("page.js", "camera.js"), ("camera-view.js", "camera.js")]:
+                              ("page.js", "reader.js"), ("page.js", "upload.js"), ("page.js", "camera.js"),
+                              ("camera-view.js", "camera.js")]:
             version = hashlib.sha256((ui / child).read_bytes()).hexdigest()
             self.assertIn(f"from './{child}?v={version}'", (ui / parent).read_text())
         english, german = (json.loads((ui / "locales" / f"{lang}.json").read_bytes()) for lang in ("en", "de"))

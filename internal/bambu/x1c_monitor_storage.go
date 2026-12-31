@@ -2,7 +2,9 @@ package bambu
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
@@ -29,6 +31,29 @@ type x1cStorageSession struct {
 	connectorapi.Filesystem
 }
 
+// x1cUploadStorageSession adds Transfers only after every upload gate is satisfied. Noneligible sessions use the
+// read-only base type and therefore do not expose a Transfers method set.
+type x1cUploadStorageSession struct {
+	x1cStorageSession
+	*x1cTransfers
+}
+
+// Send preserves the SDK's transfer classifications across driverwire. A bare sentinel becomes an internal server
+// error on beta.4. Do not include remote paths, printer responses or content in the detail.
+func (s x1cUploadStorageSession) Send(ctx context.Context, up connectorapi.Upload) error {
+	err := s.x1cTransfers.Send(ctx, up)
+	switch {
+	case errors.Is(err, connectorapi.ErrTransferBusy):
+		return connectorapi.TransferBusy.New("another upload is in progress").Wrap(err)
+	case errors.Is(err, connectorapi.ErrTransferRefused):
+		return connectorapi.TransferRefused.New("upload refused; inspect the card before any further action").Wrap(err)
+	case errors.Is(err, connectorapi.ErrTransferFailed), errors.Is(err, context.DeadlineExceeded):
+		return connectorapi.TransferFailed.New("upload not confirmed; inspect the card before any further action").Wrap(err)
+	default:
+		return err
+	}
+}
+
 // Do rejects every verb but a status refresh, including the file reads the host serves through Filesystem.
 func (s x1cStorageSession) Do(ctx context.Context, cmd connectorapi.Command) (connectorapi.Result, error) {
 	if cmd.Verb != VerbSendStateInfo {
@@ -52,6 +77,27 @@ func (d *X1CMonitor) storageRoot(
 	return root, grant, eligible
 }
 
+// uploadEligible is stricter than read-only storage. Uploads are available only when the module has opted in, the
+// endpoint is a literal RFC1918 IPv4 address with a certificate pin, the firmware is in the exact verified table, and
+// the host profile grants the non-sequential upload feature. Endpoint options never opt uploads in.
+func (d *X1CMonitor) uploadEligible(
+	firmware connectorapi.FirmwareLabel, address string, options map[string]string, profile connectorapi.Set,
+) bool {
+	root := d.storageRoots[firmware.String()]
+	return d.readOnlyStorage && d.allowUploads && root == "/" && firmware.String() == "01.12.01.00" &&
+		x1cPrivateIPv4(address) && options["tls_fingerprint"] != "" && profile.Has(connectorapi.VerbFileUpload) &&
+		!profile.Has(connectorapi.VerbFileUploadSequential)
+}
+
+func x1cPrivateIPv4(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Is4() && (ip.IsPrivate() || ip.IsLoopback())
+}
+
 // storageTelemetryFor selects the job path mapping and card signal of an eligible session. A storage session
 // publishes only paths under the prefix verified for its firmware, independently of any card presence reports.
 func (d *X1CMonitor) storageTelemetryFor(
@@ -62,7 +108,7 @@ func (d *X1CMonitor) storageTelemetryFor(
 	}
 	var media *x1cMedia
 	if firmware.String() == "01.12.01.00" { // print.sdcard verified with and without media on this firmware only.
-		media = &x1cMedia{removed: make(chan struct{})}
+		media = &x1cMedia{removed: make(chan struct{}), unsafe: make(chan struct{})}
 	}
 	prefix := d.jobPrefixes[firmware.String()]
 	return func(raw string) (string, bool) { return x1cJobPath(prefix, raw) }, media
@@ -105,6 +151,18 @@ func (d *X1CMonitor) storageFor(
 		return open(ctx, ftpsAddress, pin, code)
 	})
 	storage.media = s.x1cMedia
+	storage.scope = d.cameraScope
+	storage.refreshUpload = func(ctx context.Context) error {
+		_, err := s.refresh(ctx)
+		return err
+	}
+	storage.uploadOptIn = d.uploadEligible(s.identity.Firmware, address, options, profile)
+	if storage.uploadOptIn {
+		grant[connectorapi.VerbFileUpload] = connectorapi.Value{Flag: true}
+		// Retiring this driver cancels in-flight uploads. Release the callback when the session ends.
+		stopRetirement := context.AfterFunc(d.cameraScope, s.x1cMedia.invalidate)
+		context.AfterFunc(s.life, func() { stopRetirement() })
+	}
 	return storage, grant
 }
 
@@ -114,4 +172,12 @@ func openX1CFTPS(ctx context.Context, address, pin, accessCode string) (x1cReade
 		return nil, err // Never return a typed nil reader.
 	}
 	return client, nil
+}
+
+func openX1CFTPSWriter(ctx context.Context, address, pin, accessCode string) (x1cWriter, error) {
+	writer, err := ftps.OpenX1CWriter(ctx, address, pin, accessCode)
+	if err != nil {
+		return nil, err // Never return a typed nil writer.
+	}
+	return writer, nil
 }

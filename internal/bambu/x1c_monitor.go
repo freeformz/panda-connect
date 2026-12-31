@@ -18,7 +18,7 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.4.0")
+	X1CModuleVersion = extension.Version("0.5.0")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
@@ -66,14 +66,14 @@ func canonicalUUIDv4(id string) bool {
 	return id[14] == '4' && strings.ContainsRune("89ab", rune(id[19]))
 }
 
-// X1CBaseline returns the capability ceiling module.yaml declares for the X1C monitor module: status refresh and the
-// two file reads.
+// X1CBaseline returns the capability ceiling module.yaml declares for the X1C monitor module: status refresh, the
+// two file reads and the non-sequential upload feature.
 //
 // It names the reads even while storage is off, so it is not what a session grants: only a session eligible for storage
 // gets them. Stock host beta.4 advertises the whole declared baseline for every session regardless, because driverwire
 // forwards no ReportsProbe (https://github.com/prusa3d/prusa-connect/issues/247).
 func X1CBaseline() connectorapi.Set {
-	baseline := connectorapi.Set{VerbSendStateInfo: {Flag: true}}
+	baseline := connectorapi.Set{VerbSendStateInfo: {Flag: true}, connectorapi.VerbFileUpload: {Flag: true}}
 	maps.Copy(baseline, x1cReadCapabilities())
 	return baseline
 }
@@ -108,10 +108,11 @@ func X1CDialect() connectorapi.Dialect {
 	}
 }
 
-// X1CMonitor is an outbound driver restricted to read-only X1 Carbon monitoring.
+// X1CMonitor monitors the X1 Carbon with optional storage, uploads and camera support. It never dispatches prints.
 type X1CMonitor struct {
 	driver          *Driver
 	readOnlyStorage bool
+	allowUploads    bool
 	storageRoots    map[string]string // Exact OTA firmware to verified card root.
 	jobPrefixes     map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
 	openStorage     func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
@@ -131,6 +132,7 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 		Timeout         string `json:"timeout"`
 		StaleAfter      string `json:"stale_after"`
 		ReadOnlyStorage bool   `json:"read_only_storage"`
+		AllowUploads    bool   `json:"allow_uploads"`
 		LiveCamera      bool   `json:"live_camera"`
 		NativeCamera    string `json:"native_camera"`
 	}{}
@@ -166,6 +168,7 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	}
 	monitor := newX1CMonitor(d)
 	monitor.readOnlyStorage = cfg.ReadOnlyStorage
+	monitor.allowUploads = cfg.AllowUploads
 	monitor.liveCamera = cfg.LiveCamera
 	monitor.nativeCamera = native
 	return monitor, nil

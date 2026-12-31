@@ -52,6 +52,7 @@ func TestX1CMonitorBaselineAndDialect(t *testing.T) {
 	base := X1CBaseline()
 	want := connectorapi.Set{
 		VerbSendStateInfo:             {Flag: true},
+		connectorapi.VerbFileUpload:   {Flag: true},
 		connectorapi.VerbSendInfo:     {Flag: true},
 		connectorapi.VerbSendFileInfo: {Flag: true},
 		connectorapi.ArgumentKey(connectorapi.VerbSendFileInfo, "path"): {

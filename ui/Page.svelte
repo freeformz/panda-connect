@@ -1,7 +1,8 @@
 <script>
   import { onMount } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
-  import { listPrinters, listSlices, loadPreview } from './reader.js';
+  import { inspect, listPrinters, loadPreview } from './reader.js';
+  import { uploadSlice } from './upload.js';
 
   let { host } = $props();
   const id = $props.id();
@@ -9,6 +10,8 @@
   const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const errors = ['forbidden', 'disabled', 'offline', 'noCard', 'unsupported', 'unavailable', 'timeout', 'changed',
     'listingTooLarge'];
+  const uploadErrors = ['uploadInvalid', 'uploadCollision', 'uploadUnavailable', 'uploadForbidden', 'uploadFailed',
+    'uploadCancelled', 'uploadUncertain'];
   const limit = 16 * 1024 * 1024;
 
   // Preserve the user's choice and anonymous labels across empty, failed or reordered discoveries.
@@ -25,6 +28,16 @@
   let previewStatus = $state('');
   let image = $state('');
   let request;
+  let uploadInspection = $state.raw(null);
+  let uploadFile = $state.raw(null);
+  let uploadStatus = $state('');
+  let uploadPhase = $state('');
+  let uploadSent = $state(0);
+  let uploadTotal = $state(0);
+  let uploadRequest;
+  let uploadCancelling = $state(false);
+  let uploadGeneration = 0;
+  const uploading = $derived(uploadStatus === 'uploading' || uploadStatus === 'uploadVerifying' || uploadCancelling);
 
   // The camera has its own requests and state: it needs neither storage access nor a card.
   let camera = $state(false);
@@ -70,11 +83,100 @@
     previewStatus = file?.size > limit ? 'tooLarge' : '';
   }
 
-  function reset(message) {
+  function clearUpload() {
+    uploadGeneration++;
+    uploadRequest?.abort();
+    uploadRequest = undefined;
+    uploadCancelling = false;
+    uploadInspection = null;
+    uploadFile = null;
+    uploadStatus = '';
+    uploadPhase = '';
+    uploadSent = 0;
+    uploadTotal = 0;
+  }
+
+  function reset(message, preserveUpload = false) {
     select(null);
     files = [];
     query = '';
     status = message;
+    if (preserveUpload) uploadInspection = null;
+    else clearUpload();
+  }
+
+  function stopUpload() {
+    if (!uploadRequest || uploadCancelling) return;
+    uploadCancelling = true;
+    uploadRequest.abort();
+  }
+
+  function chooseUpload(event) {
+    const [file] = event.currentTarget.files ?? [];
+    event.currentTarget.value = '';
+    if (!file || !uploadInspection?.writable || !printer || uploading) return;
+    uploadFile = file;
+    uploadStatus = 'uploadConfirm';
+    uploadPhase = '';
+    uploadSent = 0;
+    uploadTotal = file.size;
+  }
+
+  async function upload() {
+    if (!uploadFile || !printer || !uploadInspection?.writable || uploading || host.signal.aborted) return;
+    if (previewStatus === 'loadingPreview') select(selected);
+    request = undefined;
+    const generation = ++uploadGeneration;
+    const uploadName = uploadFile.name;
+    const uploadSize = uploadFile.size;
+    uploadRequest = new AbortController();
+    const { signal } = uploadRequest;
+    uploadCancelling = false;
+    uploadStatus = 'uploading';
+    uploadPhase = 'checking';
+    uploadSent = 0;
+    uploadTotal = uploadFile.size;
+    try {
+      await uploadSlice(host, printer, uploadFile, signal, ({ phase, sent, total }) => {
+        if (signal.aborted || uploadGeneration !== generation || uploadRequest?.signal !== signal) return;
+        uploadPhase = phase;
+        uploadSent = sent;
+        uploadTotal = total;
+      }, inspect);
+      if (signal.aborted || uploadGeneration !== generation || uploadRequest?.signal !== signal) {
+        if (uploadGeneration === generation) {
+          uploadRequest = undefined;
+          uploadCancelling = false;
+          uploadStatus = 'uploadUncertain';
+        }
+        return;
+      }
+      uploadRequest = undefined;
+      uploadCancelling = false;
+      uploadStatus = 'uploadVerifying';
+      const currentPrinter = printer;
+      const refreshed = await refresh(currentPrinter, true);
+      if (uploadGeneration !== generation) return;
+      const expectedPath = `sdcard/${uploadName}`;
+      const found = refreshed?.ok && refreshed.files?.find(file => file.printerId === currentPrinter.id
+        && file.name === uploadName && file.path === expectedPath && file.size === uploadSize);
+      if (!found) {
+        uploadStatus = 'uploadUncertain';
+        return;
+      }
+      uploadFile = null;
+      uploadStatus = 'uploadComplete';
+    } catch (error) {
+      if (uploadGeneration !== generation || uploadRequest?.signal !== signal) return;
+      if (error?.code === 'uploadUncertain') uploadStatus = error.code;
+      else if (signal.aborted) uploadStatus = 'uploadCancelled';
+      else uploadStatus = uploadErrors.includes(error?.code) ? error.code : 'uploadUnavailable';
+    } finally {
+      if (uploadGeneration === generation && uploadRequest?.signal === signal) {
+        uploadRequest = undefined;
+        uploadCancelling = false;
+      }
+    }
   }
 
   function stopCamera() {
@@ -125,11 +227,11 @@
     }
   }
 
-  async function refresh(device) {
-    if (host.signal.aborted || (!device && refreshing)) return;
+  async function refresh(device, preserveUpload = false) {
+    if (host.signal.aborted || (!device && refreshing) || (uploading && !preserveUpload)) return;
     // Every refresh, Retry included, stops the camera on purpose: the printer is revalidated before another Play.
     hideCamera();
-    reset(device ? 'loadingFiles' : 'loadingPrinters');
+    reset(device ? 'loadingFiles' : 'loadingPrinters', preserveUpload);
     printer = device;
     request = new AbortController();
     const { signal } = request;
@@ -137,7 +239,7 @@
       if (!device) {
         printers = [];
         const result = await listPrinters(host, signal);
-        if (signal.aborted) return;
+        if (signal.aborted || request?.signal !== signal) return;
         for (const { id } of result) {
           if (!numbers.has(id)) numbers.set(id, numbers.size + 1);
         }
@@ -152,29 +254,37 @@
       preferredId = printer.id;
       findCamera(printer);
       status = 'loadingFiles';
-      const result = await listSlices(host, printer, signal);
-      if (signal.aborted) return;
+      const result = await inspect(host, printer, signal);
+      if (signal.aborted || request?.signal !== signal) return;
       request = undefined;
-      files = result;
+      uploadInspection = result;
+      files = result.files;
       status = files.length ? '' : 'empty';
       select(visible[0]);
+      return { ok: true, files: result.files };
     } catch (error) {
-      if (!signal.aborted) reset(errors.includes(error?.code) ? error.code : 'unavailable');
+      if (!signal.aborted && request?.signal === signal) {
+        request = undefined;
+        reset(errors.includes(error?.code) ? error.code : 'unavailable', preserveUpload);
+      }
+      return { ok: false };
     }
   }
 
   async function preview() {
-    if (!selected || previewStatus || image || host.signal.aborted) return;
+    if (!selected || previewStatus || image || uploading || host.signal.aborted) return;
     request = new AbortController();
     const { signal } = request;
     previewStatus = 'loadingPreview';
     try {
       const blob = await loadPreview(host, printer, selected, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || request?.signal !== signal) return;
+      request = undefined;
       image = URL.createObjectURL(blob);
       previewStatus = '';
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || request?.signal !== signal) return;
+      request = undefined;
       if (error?.code === 'noPreview' || error?.code === 'tooLarge') previewStatus = error.code;
       else reset(errors.includes(error?.code) ? error.code : 'unavailable');
     }
@@ -211,11 +321,11 @@
         <path d="M5 21V9l6-7h7a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1Z M10 7v2m3-4v4m3-4v4" />
       </svg>
       <h1>{t('title')}</h1>
-      <span class="badge">{t('readOnly')}</span>
+      <span class="badge">{t(uploadInspection?.writable ? 'browser' : 'readOnly')}</span>
     </div>
     <div class="controls">
       {#if printers.length > 1 || (printers.length && !printer)}
-        <select aria-label={t('printer')} onchange={(event) => refresh(printers[event.currentTarget.value])}>
+        <select aria-label={t('printer')} disabled={uploading} onchange={(event) => refresh(printers[event.currentTarget.value])}>
           {#if !printer}
             <option value="" disabled selected>{t('choosePrinter')}</option>
           {/if}
@@ -226,7 +336,7 @@
       {:else if printer}
         <bdi>{label(printer)}</bdi>
       {/if}
-      <button type="button" disabled={refreshing} onclick={() => refresh()}>
+      <button type="button" disabled={refreshing || uploading} onclick={() => refresh()}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M21 4v6h-6m6 0a9 9 0 1 0-2 8" />
         </svg>
@@ -252,6 +362,43 @@
       <div class="screen" role="img" aria-label={t('cameraAlt')} hidden={!live}>
         <canvas bind:this={screen} width="0" height="0"></canvas>
       </div>
+    </section>
+  {/if}
+
+  {#if uploadInspection?.writable || uploadStatus}
+    <section class="panel upload" aria-label={t('uploadTitle')}>
+      <div class="upload-head">
+        <div>
+          <h2>{t('uploadTitle')}</h2>
+          <p>{t('uploadStockPicker')}</p>
+          <p>{t('uploadLimit')}</p>
+        </div>
+        {#if uploadInspection?.writable && !uploading && uploadStatus !== 'uploadConfirm'}
+          <label class="picker">
+            <input type="file" accept=".3mf" onchange={chooseUpload} />
+            {t('uploadChoose')}
+          </label>
+        {/if}
+      </div>
+      {#if uploadStatus === 'uploadConfirm' && uploadFile}
+        <div class="upload-confirm">
+          <p>{t('uploadConfirm', { printer: label(printer), name: uploadFile.name })}</p>
+          <div class="upload-actions">
+            <button type="button" class="primary" onclick={upload}>{t('uploadStart')}</button>
+            <button type="button" onclick={() => { uploadFile = null; uploadStatus = ''; }}>{t('uploadCancel')}</button>
+          </div>
+        </div>
+      {:else if uploadStatus === 'uploading' || uploadStatus === 'uploadVerifying'}
+        <div class="upload-progress" role="status" aria-live="polite">
+          <p>{t('uploadProgress', { phase: t(`uploadPhase_${uploadPhase}`), sent: size(uploadSent), total: size(uploadTotal) })}</p>
+          <progress max={uploadTotal || 1} value={uploadSent}></progress>
+          {#if uploadStatus === 'uploading'}
+            <button type="button" disabled={uploadCancelling} onclick={stopUpload}>{t('uploadCancel')}</button>
+          {/if}
+        </div>
+      {:else if uploadStatus}
+        <p class="upload-result" role="status">{t(uploadStatus)}</p>
+      {/if}
     </section>
   {/if}
 
@@ -317,7 +464,7 @@
             {:else if previewStatus}
               <p>{t(previewStatus)}</p>
             {:else}
-              <button type="button" class="primary" onclick={preview} aria-describedby="{id}-cost">
+              <button type="button" class="primary" disabled={uploading} onclick={preview} aria-describedby="{id}-cost">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <rect x="3" y="3" width="18" height="18" rx="2" />
                   <circle cx="8.5" cy="8.5" r="1.5" />
@@ -407,6 +554,20 @@
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
   label.current span { color: inherit; }
   .camera { margin-bottom: 1rem; padding: .6rem 1rem; }
+  .upload { margin-bottom: 1rem; padding: 1rem; }
+  .upload-head, .upload-actions, .upload-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+  .upload-head { justify-content: space-between; }
+  .upload-head p, .upload-result { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
+  .picker { box-sizing: border-box; min-height: 2.65rem; display: inline-flex; align-items: center; justify-content: center;
+    font: inherit; font-weight: 600; color: inherit; background: var(--card, Canvas); border: 1px solid var(--input, #888);
+    border-radius: .5rem; padding: .45rem .7rem; cursor: pointer; }
+  .picker input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .picker:has(:focus-visible) { outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px; }
+  .upload-confirm, .upload-progress { margin-top: .8rem; }
+  .upload-confirm p { overflow-wrap: anywhere; }
+  .upload-progress { justify-content: flex-start; }
+  .upload-progress p { flex: 1 1 100%; }
+  .upload-progress progress { flex: 1 1 12rem; min-width: 8rem; }
   .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
   .camera p { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .camera p:not(:empty) { margin-top: .5rem; }
@@ -434,5 +595,8 @@
     .filters select { flex: 1 1 auto; }
     .tools, .detail, label { padding: .75rem; }
     .camera { padding: .5rem .75rem; }
+    .upload { padding: .75rem; }
+    .upload-head { align-items: stretch; }
+    .picker { width: 100%; }
   }
 </style>

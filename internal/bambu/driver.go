@@ -304,7 +304,21 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 			if files, grant := x1c.storageFor(s, address, endpoint.Options, profile); files != nil {
 				// Nothing else reads the set before the session is returned.
 				maps.Copy(s.caps, grant)
-				return x1cStorageSession{monitorSession: monitor, Filesystem: files}, nil
+				base := x1cStorageSession{monitorSession: monitor, Filesystem: files}
+				storage, _ := files.(*x1cStorage)
+				if storage != nil && storage.uploadOptIn {
+					host, _, _ := net.SplitHostPort(address)
+					pin, secretFile := endpoint.Options["tls_fingerprint"], endpoint.Options["access_code_file"]
+					transfers := newX1CTransfers(storage, func(ctx context.Context) (x1cWriter, error) {
+						code, err := readSecret(secretFile)
+						if err != nil {
+							return nil, x1cRefused("cannot read printer access-code file")
+						}
+						return openX1CFTPSWriter(ctx, net.JoinHostPort(host, x1cFTPSPort), pin, code)
+					})
+					return x1cUploadStorageSession{x1cStorageSession: base, x1cTransfers: transfers}, nil
+				}
+				return base, nil
 			}
 		}
 		return monitor, nil

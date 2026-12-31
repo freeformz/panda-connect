@@ -6,7 +6,7 @@
 #   panda-connect/
 #     module.yaml
 #     panda-connect_linux_arm64
-#     ui/{index.js,page.js,camera-view.js,reader.js,camera.js,locales/en.json,locales/de.json}
+#     ui/{index.js,page.js,camera-view.js,reader.js,upload.js,camera.js,locales/en.json,locales/de.json}
 #     checksums.txt
 #   panda-connect-<version>.tar.gz   (deterministic gzip tar of the same root entries)
 set -eu
@@ -53,7 +53,7 @@ RELEASE_DIR="$OUT_DIR/$MODULE_NAME"
 ARCHIVE="$OUT_DIR/${MODULE_NAME}-${MODULE_VERSION}.tar.gz"
 
 # Keep one explicit list for staging, validating existing outputs, checksumming and publishing.
-set -- ui/index.js ui/page.js ui/camera-view.js ui/reader.js ui/camera.js ui/locales/en.json ui/locales/de.json
+set -- ui/index.js ui/page.js ui/camera-view.js ui/reader.js ui/upload.js ui/camera.js ui/locales/en.json ui/locales/de.json
 
 check_output() {
 	python3 - "$RELEASE_DIR" "$ARCHIVE" "$BIN_NAME" "$@" <<'PY'

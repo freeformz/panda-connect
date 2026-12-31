@@ -77,7 +77,7 @@ func TestModuleManifest(t *testing.T) {
 			caps = append(caps, req.Capability)
 		}
 	}
-	wantCaps := []string{"access.check", "camera.accept", "device.get", "driver.capabilities", "driver.ended", "driver.state"}
+	wantCaps := []string{"access.check", "camera.accept", "device.get", "driver.capabilities", "driver.content", "driver.ended", "driver.progress", "driver.state"}
 	if !reflect.DeepEqual(caps, wantCaps) {
 		t.Fatalf("required capabilities = %v, want %v", caps, wantCaps)
 	}
@@ -118,8 +118,9 @@ func TestModuleManifest(t *testing.T) {
 	if err := dec.Decode(&baseline); err != nil {
 		t.Fatalf("strict decode driver.baseline: %v", err)
 	}
-	if len(baseline.Verbs()) != 3 || !baseline.Has(bambu.VerbSendStateInfo) ||
-		!baseline.Has(connectorapi.VerbSendInfo) || !baseline.Has(connectorapi.VerbSendFileInfo) {
+	if len(baseline.Verbs()) != 4 || !baseline.Has(bambu.VerbSendStateInfo) ||
+		!baseline.Has(connectorapi.VerbSendInfo) || !baseline.Has(connectorapi.VerbSendFileInfo) ||
+		!baseline.Has(connectorapi.VerbFileUpload) {
 		t.Fatalf("unexpected driver.baseline: %v", baseline)
 	}
 	if !reflect.DeepEqual(baseline, bambu.X1CBaseline()) {
@@ -130,6 +131,7 @@ func TestModuleManifest(t *testing.T) {
 		{Key: "timeout", Type: extension.OptionDuration, Default: bambu.DefaultTimeout.String()},
 		{Key: "stale_after", Type: extension.OptionDuration, Default: "2m0s"},
 		{Key: "read_only_storage", Type: extension.OptionBool, Default: "false"},
+		{Key: "allow_uploads", Type: extension.OptionBool, Default: "false"},
 		{Key: "live_camera", Type: extension.OptionBool, Default: "false"},
 		{Key: "native_camera", Type: extension.OptionString, Default: ""},
 	}

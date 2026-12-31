@@ -1,5 +1,5 @@
-// Command panda-connect-module serves read-only Bambu Lab X1 Carbon monitoring as a Prusa Connect out-of-process driver
-// module over sdk/driverwire, with an opt-in camera live view over sdk/routesapi.
+// Command panda-connect-module monitors Bambu Lab X1 Carbon printers as an out-of-process Prusa Connect driver.
+// It offers opt-in SD card browsing and uploads over sdk/driverwire and a live camera view over sdk/routesapi.
 package main
 
 import (

@@ -117,10 +117,10 @@ function validSlice({ name, path, size, modified }) {
 
 function slices(printerId, { directory, items }) {
   if (directory?.name !== 'sdcard' || directory.path !== 'sdcard' || directory.folder !== true
-      || directory.read_only !== true || directory.size !== 0 || !Array.isArray(items)) fail();
+      || typeof directory.read_only !== 'boolean' || directory.size !== 0 || !Array.isArray(items)) fail();
   if (items.length > 1000) fail('listingTooLarge');
   const seen = new Set();
-  return items.map(row => {
+  const files = items.map(row => {
     if (row.folder !== false || row.read_only !== true || !validSlice(row)) fail();
     const { name, path, size, modified } = row;
     const key = name.toLowerCase();
@@ -130,6 +130,7 @@ function slices(printerId, { directory, items }) {
     if (modified !== undefined) file.modified = modified;
     return file;
   });
+  return { files, writable: directory.read_only === false };
 }
 
 async function freshRoot(host, printer, signal) {
@@ -150,7 +151,7 @@ async function freshRoot(host, printer, signal) {
   if (!storage.items.length) fail('noCard');
   const [card] = storage.items;
   if (storage.items.length !== 1 || card.mountpoint !== '/sdcard' || card.name !== 'sdcard'
-      || card.read_only !== true || card.type !== 'Bambu local storage') fail();
+      || typeof card.read_only !== 'boolean' || card.type !== 'Bambu local storage') fail();
 
   // Refresh starts or joins one read. Ignore all held rows while it runs. beta.4 marks even a *completed* poll
   // stale because that GET reads the result from memory. Never accept stale on the initial refresh or on failure.
@@ -163,7 +164,8 @@ async function freshRoot(host, printer, signal) {
     if (listing.reading !== true) {
       if (listing.reading !== undefined && listing.reading !== false) fail();
       if (listing.stale !== undefined && (typeof listing.stale !== 'boolean' || listing.stale && !attempt)) fail();
-      return slices(path.device_id, listing);
+      const result = slices(path.device_id, listing);
+      return { ...result, writable: !card.read_only && result.writable };
     }
     await new Promise(resolve => {
       const done = () => {
@@ -179,7 +181,14 @@ async function freshRoot(host, printer, signal) {
 }
 
 export async function listSlices(host, printer, signal) {
-  return read(host, signal, 25, stop => freshRoot(host, printer, stop));
+  return read(host, signal, 25, async stop => (await freshRoot(host, printer, stop)).files);
+}
+
+export async function inspect(host, printer, signal) {
+  return read(host, signal, 25, async stop => {
+    const root = await freshRoot(host, printer, stop);
+    return { writable: root.writable, files: root.files };
+  });
 }
 
 async function png(response, query, signal) {
@@ -222,7 +231,7 @@ export async function loadPreview(host, printer, file, signal) {
     if (!validSlice(selected) || selected.printerId !== printer?.id) fail('changed');
     if (selected.size > maxArchive) fail('tooLarge');
     if (!selected.size) fail('noPreview');
-    const files = await freshRoot(host, printer, stop);
+    const { files } = await freshRoot(host, printer, stop);
     const current = files.find(row => row.path === selected.path && row.printerId === selected.printerId);
     if (!current || current.size !== selected.size || current.modified !== selected.modified) fail('changed');
     const path = { device_id: current.printerId };

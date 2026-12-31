@@ -30,7 +30,8 @@ const x1cTestCode = "test-code"
 type x1cFake struct {
 	replies  map[string]string // verb -> reply sent instead of the default behavior
 	files    map[string]string // "LIST /dir" or "RETR /file" -> data
-	finals   map[string]string // "LIST /dir" or "RETR /file" -> reply replacing 226
+	stored   map[string][]byte // staged path -> data received by STOR
+	finals   map[string]string // transfer command -> reply replacing 226
 	dataTLS  *tls.Config       // replaces the control TLS config on data connections
 	stallAt  string            // "login", "data-tls", "data" or "completion"
 	stalled  chan struct{}     // signalled when stallAt is reached
@@ -69,6 +70,7 @@ func newX1CFake(t *testing.T) *x1cFake {
 		replies: map[string]string{},
 		finals:  map[string]string{},
 		files:   map[string]string{"LIST /": "drwxr-xr-x 1 u g 0 Nov 17 12:00 cache\r\n", "RETR /cache/a b.3mf": "archive bytes"},
+		stored:  map[string][]byte{},
 		stalled: make(chan struct{}, 1),
 		release: make(chan struct{}),
 		config:  cfg,
@@ -139,6 +141,7 @@ func (f *x1cFake) serve(socket net.Conn) {
 	write("220-fake X1C\r\n multiline\r\n220 ready")
 	reader := bufio.NewReader(c)
 	var passive net.Listener
+	var renameFrom string
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -181,6 +184,64 @@ func (f *x1cFake) serve(socket net.Conn) {
 				n, _ := strconv.Atoi(port)
 				write("227 Entering Passive Mode (203,0,113,9," + strconv.Itoa(n>>8) + "," + strconv.Itoa(n&255) + ")")
 			}
+		case "STOR":
+			write("150 data follows")
+			raw, err := passive.Accept()
+			_ = passive.Close()
+			if err != nil {
+				return
+			}
+			f.track(raw)
+			cfg := f.config
+			if f.dataTLS != nil {
+				cfg = f.dataTLS
+			}
+			data := tls.Server(raw, cfg)
+			if data.Handshake() != nil {
+				_ = raw.Close()
+				continue
+			}
+			content, err := io.ReadAll(data)
+			if err != nil {
+				_ = raw.Close()
+				continue
+			}
+			f.mu.Lock()
+			f.stored[arg] = content
+			f.mu.Unlock()
+			if f.stall("data") {
+				return
+			}
+			_ = data.Close()
+			if f.stall("completion") {
+				return
+			}
+			if final, ok := f.finals[line]; ok {
+				write(final)
+			} else {
+				write("226 done")
+			}
+		case "RNFR":
+			f.mu.Lock()
+			_, ok := f.stored[arg]
+			f.mu.Unlock()
+			if !ok {
+				write("550 not found")
+				continue
+			}
+			renameFrom = arg
+			write("350 ready")
+		case "RNTO":
+			if renameFrom == "" {
+				write("503 bad sequence")
+				continue
+			}
+			f.mu.Lock()
+			f.stored[arg] = f.stored[renameFrom]
+			delete(f.stored, renameFrom)
+			f.mu.Unlock()
+			renameFrom = ""
+			write("250 renamed")
 		case "LIST", "RETR":
 			content, ok := f.files[line]
 			if !ok {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import test from 'node:test';
-import { listPrinters, listSlices, loadPreview } from './reader.js';
+import { inspect, listPrinters, listSlices, loadPreview } from './reader.js';
 
 const id = '12222222-3333-4444-8555-666666666666';
 const other = '22222222-3333-4444-8555-666666666666';
@@ -46,6 +46,7 @@ function setup(overrides = {}) {
   return {
     host, calls, session, controller, signal,
     list: () => listSlices(host, printer, signal),
+    inspect: () => inspect(host, printer, signal),
     preview: (selection = file) => loadPreview(host, printer, selection, signal),
   };
 }
@@ -102,7 +103,6 @@ test('reported absence, unconfirmed or incorrect storage, and a confirmed empty 
   for (const [reply, code] of [
     [{ reported: true, items: [] }, 'noCard'], [{ reported: false, items: [] }, 'unavailable'],
     [{ reported: false, items: [card] }, 'unavailable'], [{ reported: true }, 'unavailable'],
-    [{ reported: true, items: [{ ...card, read_only: false }] }, 'unavailable'],
     [{ reported: true, items: [{ ...card, mountpoint: '/other' }] }, 'unavailable'],
   ]) {
     const { list, calls } = setup({ listDeviceStorages: reply });
@@ -110,6 +110,37 @@ test('reported absence, unconfirmed or incorrect storage, and a confirmed empty 
     assert.equal(calls.length, 2);
   }
   assert.deepEqual(await setup({ listDeviceFiles: { directory, items: [] } }).list(), []);
+});
+
+test('accepts explicit writable storage and directory flags while keeping file rows read-only', async () => {
+  for (const mountWritable of [false, true]) {
+    for (const directoryWritable of [false, true]) {
+      const result = await setup({
+        listDeviceStorages: { reported: true, items: [{ ...card, read_only: !mountWritable }] },
+        listDeviceFiles: { directory: { ...directory, read_only: !directoryWritable }, items: [row] },
+      }).list();
+      assert.deepEqual(result, [file]);
+    }
+  }
+});
+
+test('reports writable only when both mount and directory are explicitly writable', async () => {
+  for (const mountWritable of [false, true]) {
+    for (const directoryWritable of [false, true]) {
+      const api = setup({
+        listDeviceStorages: { reported: true, items: [{ ...card, read_only: !mountWritable }] },
+        listDeviceFiles: { directory: { ...directory, read_only: !directoryWritable }, items: [row] },
+      });
+      assert.equal((await api.inspect()).writable, mountWritable && directoryWritable);
+    }
+  }
+});
+
+test('requires explicit boolean read_only flags for the mount and directory', async () => {
+  for (const change of [{ read_only: undefined }, { read_only: null }, { read_only: 'false' }, { read_only: 0 }]) {
+    await rejects(setup({ listDeviceStorages: { reported: true, items: [{ ...card, ...change }] } }).list(), 'unavailable');
+    await rejects(setup({ listDeviceFiles: { directory: { ...directory, ...change }, items: [] } }).list(), 'unavailable');
+  }
 });
 
 test('refresh starts once; ignore held rows until the read lands; no individual file or thumbnail reads', async t => {
