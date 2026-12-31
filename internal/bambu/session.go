@@ -75,6 +75,7 @@ type Session struct {
 	x1cTelemetry        func(connectorapi.FirmwareLabel) (func(string) (string, bool), *x1cMedia)
 	x1cMedia            *x1cMedia
 	x1cSession          bool
+	dispatch            *x1cDispatchEngine
 	x1cControlsEligible bool
 	controlEnabledSent  bool
 	controlUpdates      chan struct{}
@@ -265,6 +266,9 @@ func (s *Session) run() {
 			}
 			if s.x1cSession {
 				s.x1cControlReply(frame, received.at)
+				if s.dispatch != nil {
+					s.dispatch.reply(frame, received.at)
+				}
 			} else if model.controls || model.dispatch {
 				s.controlReply(frame, received.at)
 			}
@@ -285,6 +289,13 @@ func (s *Session) run() {
 				s.observeControl(patches, received.at)
 			}
 			if s.x1cSession {
+				if s.dispatch != nil {
+					s.dispatch.observe(frame, patches, full, received.at)
+				}
+				if !initial {
+					enabled, _ := json.Marshal(s.dispatch != nil)
+					patches = append(patches, connectorapi.StatePatch{Path: "/bambu/dispatch_enabled", Value: enabled})
+				}
 				patches = append(patches, s.updateX1CControls(frame, patches, full, received.at)...)
 			}
 			if s.x1cMedia != nil {

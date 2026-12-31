@@ -6,8 +6,8 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 )
 
-// cancelOnStreamEnd adapts driver.do and driver.send to beta.4. Their request context is not canceled when a peer
-// abandons a call, but the peer does end the call stream. Neither accepts payload on that stream: driver.send uses
+// cancelOnStreamEnd adapts driver.do, driver.send and module routes to beta.4. The request context stays live if a peer
+// abandons a call, but the peer does end the call stream. Requests are in the RPC envelope. driver.send uses
 // separate driver.content streams. Cancellation after a publish cannot undo the command.
 func cancelOnStreamEnd(handler wirerpc.Handler) wirerpc.Handler {
 	return func(ctx context.Context, call wirerpc.Call) (any, error) {

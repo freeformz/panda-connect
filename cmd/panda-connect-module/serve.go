@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/prusa3d/prusa-connect/sdk/accessapi"
@@ -17,6 +19,7 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 	"github.com/skaronator/panda-connect/internal/bambu"
+	"github.com/skaronator/panda-connect/internal/x1cdispatch"
 )
 
 // serve answers the host on channel until it goes, and then closes every session. It is driverwire.Run of SDK
@@ -35,10 +38,32 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	methods[driverwire.MethodDo] = cancelOnStreamEnd(methods[driverwire.MethodDo])
 	cameraClient := cameraapi.NewClient(conn)
 	binding := &cameraBinding{}
-	methods[routesapi.MethodServe] = routesapi.Serve(cameraRoutesConfigured(deviceapi.NewClient(conn), cameras,
-		accessapi.NewClient(conn), binding))
+	var mu sync.Mutex
+	var current *bambu.X1CMonitor
+	devices, access := deviceapi.NewClient(conn), accessapi.NewClient(conn)
+	camera := cameraRoutesConfigured(devices, cameras, access, binding)
+	dispatch := dispatchRoutes(devices, access, func() x1cdispatch.Dispatcher {
+		mu.Lock()
+		defer mu.Unlock()
+		if current == nil {
+			return nil
+		}
+		return current
+	})
+	// Do not clean or redirect a path. Each handler validates its own exact request and caller.
+	methods[routesapi.MethodServe] = cancelOnStreamEnd(routesapi.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dispatch/") {
+			dispatch.ServeHTTP(w, r)
+			return
+		}
+		camera.ServeHTTP(w, r)
+	})))
 	methods[wirerpc.MethodInfo] = func(context.Context, wirerpc.Call) (any, error) {
 		fragment, err := cameraFragment()
+		if err != nil {
+			return nil, err
+		}
+		fragment, err = dispatchFragment(fragment)
 		if err != nil {
 			return nil, err
 		}
@@ -47,8 +72,6 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 			Serves: append(driverwire.Methods(), wirerpc.MethodConfigure),
 		}, fragment)
 	}
-	var mu sync.Mutex
-	var current *bambu.X1CMonitor
 	var nativeCancel context.CancelFunc
 	stopCamera := func() {
 		mu.Lock()
@@ -66,7 +89,7 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	}
 	defer stopCamera()
 	methods[wirerpc.MethodConfigure] = wirerpc.ConfigureGranted(
-		func(_ context.Context, settings json.RawMessage, _ wirerpc.Grants) error {
+		func(_ context.Context, settings json.RawMessage, grants wirerpc.Grants) error {
 			driver, err := bambu.NewX1C(connectorapi.Spec{Config: settings, Logger: log})
 			if err != nil {
 				return err
@@ -74,6 +97,9 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 			monitor, ok := driver.(*bambu.X1CMonitor)
 			if !ok {
 				return fmt.Errorf("unexpected driver %T", driver)
+			}
+			if err := monitor.UseDispatchData(grants.Data); err != nil {
+				return err
 			}
 			monitor.UseCameras(cameras)
 			mu.Lock()

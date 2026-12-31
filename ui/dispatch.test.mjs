@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
+
+const id = '12222222-3333-4444-8555-666666666666';
+const printer = { id, name: 'Bench', connected: true, firmware: '01.12.01.00' };
+const file = { printerId: id, path: 'sdcard/bench.gcode.3mf', size: 4096 };
+const review = {
+  token: 'a'.repeat(32), path: '/sdcard/bench.gcode.3mf', sha256: 'b'.repeat(64), size: 4096,
+  slice: { plate: 1, model: 'Bambu Lab X1 Carbon', nozzle: '0.4', filaments: [{ id: 1, material: 'PLA', color: '#112233' }] },
+  sources: [{ label: 'A1', material: 'PLA', color: '#112233' }, { label: 'B4', material: 'PETG', color: '#445566' }],
+};
+const device = {
+  ...printer, kind: 'printer', vendor: 'Bambu Lab', model: 'X1 Carbon', driver: 'studio-driver', retired: false,
+  actions: ['observe', 'operate'], firmware: '01.12.01.00',
+  state: { '/bambu/dispatch_enabled': true, '/state': 'IDLE' },
+};
+
+function response(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+function setup({ deviceValue = device, jobs = { current: null }, posts = [] } = {}) {
+  const calls = [];
+  const host = {
+    self: 'driver:studio-driver', namespace: 'com.example.panda', signal: new AbortController().signal,
+    client: {
+      async getDevice(request) { calls.push({ method: 'getDevice', request }); return deviceValue; },
+      async getDeviceJobs(request) { calls.push({ method: 'getDeviceJobs', request }); return typeof jobs === 'function' ? jobs() : jobs; },
+      transport: {
+        async call(operation, request) {
+          assert.equal(operation.body, 'application/json');
+          calls.push({ method: 'post', operation, request });
+          const next = posts.shift();
+          if (next instanceof Error) throw next;
+          return next;
+        },
+      },
+    },
+  };
+  return { host, calls };
+}
+function rejects(promise, code) { return assert.rejects(promise, { name: 'Error', code, message: code }); }
+
+test('reviews one exact canonical path with JSON headers and no retry', async () => {
+  const api = setup({ posts: [response(review)] });
+  const snapshot = await readDispatchSnapshot(api.host, printer, undefined);
+  const result = await reviewDispatch(api.host, printer, file, snapshot, undefined);
+  assert.deepEqual(result, review);
+  const post = api.calls.at(-1);
+  assert.equal(post.operation.method, 'post');
+  assert.equal(post.operation.path, '/api/v1/modules/{namespace}/dispatch/{device}/review');
+  assert.deepEqual(post.request.path, { namespace: api.host.namespace, device: id });
+  assert.deepEqual(post.request.body, { path: review.path });
+  assert.deepEqual(post.request.header, { 'Content-Type': 'application/json', Accept: 'application/json' });
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+});
+
+test('requires every eligibility gate and accepts only the historical FINISHED job shape', async () => {
+  for (const change of [
+    { actions: ['observe'] }, { connected: false }, { firmware: '01.12.01.01' },
+    { state: { ...device.state, '/bambu/dispatch_enabled': false } },
+    { issues: [{ reason: 'other', severity: 'info' }] },
+  ]) {
+    const api = setup({ deviceValue: { ...device, ...change } });
+    assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, false);
+  }
+  const informational = setup({ deviceValue: { ...device, issues: [{ reason: 'no_capability_profile', severity: 'info' }] } });
+  assert.equal((await readDispatchSnapshot(informational.host, printer)).eligible, true);
+  const finished = {
+    ...device, state: { '/bambu/dispatch_enabled': true, '/state': 'FINISHED', '/job/id': 'old',
+      '/job/state': 'FINISHED', '/job/outcome': 'finished' },
+  };
+  const api = setup({
+    deviceValue: { ...finished, job: { running: false } },
+    jobs: { current: null },
+  });
+  assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, true);
+});
+
+test('maps HTTP refusal statuses without exposing or retrying and never posts when unsafe', async () => {
+  for (const [status, code] of [[400, 'dispatchMalformed'], [403, 'dispatchForbidden'], [409, 'dispatchUnsafe'], [503, 'dispatchUnavailable']]) {
+    const api = setup({ posts: [response({ detail: 'private' }, status)] });
+    const snapshot = await readDispatchSnapshot(api.host, printer);
+    await rejects(reviewDispatch(api.host, printer, file, snapshot), code);
+    assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+  }
+  const api = setup({ posts: [response(review)] });
+  const snapshot = await readDispatchSnapshot(api.host, printer);
+  await rejects(reviewDispatch(api.host, printer, { ...file, size: 4 }, snapshot), 'dispatchMalformed');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+});
+
+test('publishes once, then requires the new matching device job', async () => {
+  const api = setup({ posts: [response(review), response({ job_id: 'new-job' })] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const checked = await reviewDispatch(api.host, printer, file, before, undefined);
+  api.host.client.getDeviceJobs = async request => {
+    api.calls.push({ method: 'getDeviceJobs', request });
+    return { current: api.calls.filter(call => call.method === 'getDeviceJobs').length > 2
+      ? { device_id: id, device_job_id: 'new-job', state: 'PRINTING' } : null };
+  };
+  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before);
+  assert.equal(result.job_id, 'new-job');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 2);
+  const post = api.calls.filter(call => call.method === 'post').at(-1);
+  assert.equal(post.operation.path, '/api/v1/modules/{namespace}/dispatch/{device}/start');
+  assert.deepEqual(post.request.body, { token: review.token, sha256: review.sha256, plate: 1,
+    selections: [{ id: 1, source: 'A1' }], confirm: 'start' });
+});
+
+test('requires an explicit matching external source and rejects duplicate or C/D mappings', async () => {
+  const api = setup({ posts: [response({ job_id: 'new-job' })] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const externalReview = { ...review, sources: [{ label: 'external', material: 'PLA', color: '#112233' }] };
+  let reads = 0;
+  api.host.client.getDeviceJobs = async request => {
+    api.calls.push({ method: 'getDeviceJobs', request });
+    reads++;
+    return reads > 1 ? { current: { device_id: id, device_job_id: 'new-job', state: 'PRINTING' } } : { current: null };
+  };
+  const result = await startDispatch(api.host, printer, externalReview, [{ id: 1, source: 'external' }], before);
+  assert.equal(result.job_id, 'new-job');
+  const missingExternal = { ...review, sources: [{ label: 'A1', material: 'PLA', color: '#112233' }] };
+  const second = setup();
+  const snapshot = await readDispatchSnapshot(second.host, printer);
+  await rejects(startDispatch(second.host, printer, missingExternal, [{ id: 1, source: 'external' }], snapshot), 'dispatchUnsafe');
+  await rejects(startDispatch(second.host, printer, review, [{ id: 1, source: 'C1' }], snapshot), 'dispatchUnsafe');
+  const mixed = { ...review, slice: { ...review.slice, filaments: [
+    ...review.slice.filaments, { id: 2, material: 'PLA', color: '#445566' },
+  ] }, sources: [...review.sources, { label: 'external', material: 'PLA', color: '#112233' }] };
+  await rejects(startDispatch(second.host, printer, mixed, [{ id: 1, source: 'external' }, { id: 2, source: 'A1' }], snapshot), 'dispatchUnsafe');
+  const duplicate = { ...review, slice: { ...review.slice, filaments: [
+    ...review.slice.filaments, { id: 2, material: 'PLA', color: '#445566' },
+  ] } };
+  await rejects(startDispatch(second.host, printer, duplicate, [{ id: 1, source: 'A1' }, { id: 2, source: 'A1' }], snapshot), 'dispatchUnsafe');
+});
+
+test('current jobs always preclude dispatch, even when terminal-looking', async () => {
+  const api = setup({ jobs: { current: { device_id: id, device_job_id: 'old', state: 'FINISHED', running: false } } });
+  const snapshot = await readDispatchSnapshot(api.host, printer);
+  assert.equal(snapshot.eligible, false);
+});
+
+test('never retries an ambiguous start or accepts an external source for multiple filaments', async () => {
+  const api = setup({ posts: [response({ job_id: 'new-job' })] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const checked = { ...review, slice: { ...review.slice, filaments: [
+    ...review.slice.filaments, { id: 2, material: 'PETG', color: '#445566' },
+  ] } };
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'external' }, { id: 2, source: 'B4' }], before), 'dispatchUnsafe');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 0);
+});

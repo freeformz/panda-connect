@@ -1,8 +1,10 @@
 name: panda-connect
 kind: driver
-version: 0.6.0
+version: 0.7.0
 license: AGPL-3.0-only
 contract_major: 1
+needs:
+  data: true
 require:
   core: ">=0.1.0-beta.4"
   core-driver.state: "*"
@@ -13,6 +15,7 @@ require:
   core-access.check: "*"
   core-camera.accept: "*"
   core-device.get: "*"
+  core-device.jobs: "*"
 permissions:
   - operate
 checks:
@@ -44,6 +47,12 @@ options:
     summary: >-
       Allow experimental pause, resume and cancel for the current X1 Carbon job from the Panda page. Requires
       pinned firmware 01.12.01.00 and a private IPv4 endpoint. Does not allow starting prints.
+  - key: allow_print_dispatch
+    type: bool
+    default: "false"
+    summary: >-
+      Allow experimental starts of explicitly reviewed, single-plate X1 Carbon slices from the Panda page.
+      Requires read_only_storage, a private pinned printer on 01.12.01.00 and durable module data.
   - key: live_camera
     type: bool
     default: "false"
@@ -59,7 +68,7 @@ options:
 platforms:
   - linux_arm64
 title: Panda Connect (X1 Carbon)
-summary: Monitor X1 Carbon printers locally with optional video, SD browsing, uploads and active job controls.
+summary: Monitor X1 Carbon printers locally with optional video, SD browsing, uploads, job controls and confirmed print starts.
 issue_tracker: https://github.com/skaronator/panda-connect/issues
 lifecycle: experimental
 camera_types:

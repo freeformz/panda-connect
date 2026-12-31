@@ -18,7 +18,7 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.6.0")
+	X1CModuleVersion = extension.Version("0.7.0")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )
@@ -112,12 +112,14 @@ func X1CDialect() connectorapi.Dialect {
 	}
 }
 
-// X1CMonitor monitors the X1 Carbon with optional storage, uploads, camera and print controls. It never dispatches prints.
+// X1CMonitor monitors the X1 Carbon with optional storage, uploads, camera and print controls. Dispatch is a separate opt-in.
 type X1CMonitor struct {
 	driver             *Driver
 	readOnlyStorage    bool
 	allowUploads       bool
 	allowPrintControls bool
+	allowPrintDispatch bool
+	dispatch           x1cDispatchRegistry
 	storageRoots       map[string]string // Exact OTA firmware to verified card root.
 	jobPrefixes        map[string]string // Exact OTA firmware to verified raw gcode_file prefix of that root.
 	openStorage        func(ctx context.Context, address, pin, accessCode string) (x1cReader, error)
@@ -139,6 +141,7 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 		ReadOnlyStorage    bool   `json:"read_only_storage"`
 		AllowUploads       bool   `json:"allow_uploads"`
 		AllowPrintControls bool   `json:"allow_print_controls"`
+		AllowPrintDispatch bool   `json:"allow_print_dispatch"`
 		LiveCamera         bool   `json:"live_camera"`
 		NativeCamera       string `json:"native_camera"`
 	}{}
@@ -176,6 +179,10 @@ func NewX1C(spec connectorapi.Spec) (connectorapi.Driver, error) {
 	monitor.readOnlyStorage = cfg.ReadOnlyStorage
 	monitor.allowUploads = cfg.AllowUploads
 	monitor.allowPrintControls = cfg.AllowPrintControls
+	if cfg.AllowPrintDispatch && !cfg.ReadOnlyStorage {
+		return nil, InvalidConfig.New("print dispatch requires read_only_storage")
+	}
+	monitor.allowPrintDispatch = cfg.AllowPrintDispatch
 	monitor.liveCamera = cfg.LiveCamera
 	monitor.nativeCamera = native
 	return monitor, nil

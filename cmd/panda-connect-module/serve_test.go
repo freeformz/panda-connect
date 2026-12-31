@@ -134,11 +134,16 @@ func TestCameraOverWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := info.Validate(); err != nil || !info.Answers(routesapi.MethodServe) ||
-		info.Version != "0.6.0" || info.Name != "panda-connect" {
+		info.Version != "0.7.0" || info.Name != "panda-connect" {
 		t.Fatalf("info = %+v %v", info, err)
 	}
 	if _, err := routesapi.ParseFragment(info.OpenAPI); err != nil {
 		t.Fatal(err)
+	}
+	for _, route := range []string{"/dispatch/{device}/review", "/dispatch/{device}/start"} {
+		if !strings.Contains(string(info.OpenAPI), route) {
+			t.Fatalf("missing route %s", route)
+		}
 	}
 	if got := enabled(); got != `{"enabled":false}` {
 		t.Fatalf("before configure: %s", got)

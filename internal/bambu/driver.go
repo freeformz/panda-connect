@@ -190,7 +190,12 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 			s.controlMu.Lock()
 			s.x1cControlsEligible = eligible
 			s.controlMu.Unlock()
-			return x1c.storageTelemetryFor(firmware, endpoint.Options, profile)
+			path, media := x1c.storageTelemetryFor(firmware, endpoint.Options, profile)
+			if media != nil && x1c.allowPrintDispatch && x1c.dispatch.journal != nil && x1cPrivateIPv4(address) &&
+				firmware.String() == "01.12.01.00" && profile.Has(VerbSendStateInfo) && x1c.cameraScope.Err() == nil {
+				s.dispatch = &x1cDispatchEngine{}
+			}
+			return path, media
 		}
 	}
 	// Stay within signed 32-bit firmware parsers while avoiding predictable
@@ -323,6 +328,9 @@ func (d *Driver) connect(ctx context.Context, endpoint connectorapi.Endpoint, pr
 				maps.Copy(s.caps, grant)
 				base := x1cStorageSession{monitorSession: monitor, Filesystem: files}
 				storage, _ := files.(*x1cStorage)
+				if storage != nil && s.dispatch != nil {
+					x1c.dispatch.register(s, storage)
+				}
 				if storage != nil && storage.uploadOptIn {
 					host, _, _ := net.SplitHostPort(address)
 					pin, secretFile := endpoint.Options["tls_fingerprint"], endpoint.Options["access_code_file"]

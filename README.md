@@ -18,7 +18,7 @@ connection, the Bambu Connect app, or a local Prusa Connect checkout. The
 | --- | --- |
 | H3C (`01.01.03.00`) | Live monitoring, PrintTool and AMS 3H inventory, FTPS browsing, and H.264 video over WebRTC. The live API returned control descriptors and rejected invalid inputs. Valid controls, uploads, and print starts have only been tested with a printer fake. |
 | A1 mini (`01.07.02.00`) and P2S (`01.02.00.00`) | Read-only monitoring tested with fakes. The firmware versions come from fixtures. |
-| X1 Carbon (`01.12.01.00`) | Live monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. Opt-in [root browsing and file previews](#x1-carbon-storage-and-previews) since `0.1.2`; `0.1.3` handles missing cards. `0.2.0` adds the Panda Connect browser; `0.3.0` adds an [on-demand camera](#x1-carbon-live-camera); `0.4.0` integrates it with **Cameras** and **Now**; `0.5.0` adds [uploads](#x1-carbon-uploads); `0.6.0` adds [active job controls](#x1-carbon-job-controls). Storage, uploads, camera and controls are off by default. |
+| X1 Carbon (`01.12.01.00`) | Live monitoring on stock Prusa Connect `0.1.0-beta.4` with two AMS units. Opt-in [root browsing and file previews](#x1-carbon-storage-and-previews) since `0.1.2`; `0.1.3` handles missing cards. `0.2.0` adds the Panda Connect browser; `0.3.0` adds an [on-demand camera](#x1-carbon-live-camera); `0.4.0` integrates it with **Cameras** and **Now**; `0.5.0` adds [uploads](#x1-carbon-uploads); `0.6.0` adds [active job controls](#x1-carbon-job-controls); `0.7.0` adds [reviewed print starts](#x1-carbon-print-dispatch). All are off by default. |
 | A1, A2L, P1P, P1S, X1, X1E, X2D, H2S, H2D, H2D Pro, H2C | Read-only profiles with synthetic handshake coverage. Monitoring is unverified. |
 
 In the in-process driver, read-only profiles report printer state, nozzle and
@@ -233,7 +233,8 @@ not raw captures or a stock server installation.
 
 By default the module only monitors the printer and refreshes status. Uploading
 a slice never starts a print. The optional controls apply only to an existing
-job. There is no print dispatch or filament accounting. AMS material readings
+job. Starting a print requires a separate opt-in and review. There is no
+automatic filament accounting. AMS material readings
 are not spool assignments. Stock beta.4 uses the module's baseline directly, so the
 UI can report that no capability profile matched even while monitoring works.
 
@@ -452,6 +453,63 @@ printer from another client at the same time. If the outcome is uncertain, inspe
 the printer before taking further action. Closing the page cannot undo a command.
 Control behavior on physical hardware has not been verified.
 
+### X1 Carbon print dispatch
+
+**Experimental, off by default and unverified on physical hardware.** Only enable on
+an access-controlled Connect Local server with sign-in **required**. In open mode
+beta.4 assigns requests a configured user principal; a module cannot distinguish
+that principal from the same signed-in user. Require trusted operators and supervise
+at the printer. Enable `read_only_storage` and `allow_print_dispatch`, grant the
+module its persistent data directory, and reconnect. The endpoint must be a pinned
+private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independent.
+
+1. Select a root `.gcode.3mf` on the Panda page and choose **Review print**. This
+   retrieves the whole file into memory. Check the printer, filename, SHA-256,
+   size, plate, nozzle, materials and colors. Review does not start a job.
+2. Select each loaded source explicitly. A1–A4 and B1–B4 are slots 0–7 in that
+   order. The external spool is a separate single-filament choice only when the
+   printer explicitly reports that feed and its material. Materials must match;
+   verify colors and the actual spools yourself. No mapping is preselected.
+3. Verify the slice is trusted, the bed is clear, the correct plate is installed
+   and the physical sources match. Bed type is automatic and bed leveling is
+   requested. Timelapse, flow and vibration calibration, and layer inspection
+   are not requested. Type `start` and choose **Start print** once.
+
+Only single-plate, single-nozzle 0.4 mm slices are supported. Use the upload
+filename and archive limits. The G-code member, model and slice metadata must
+agree on one plate. Use an X1 Carbon profile (`BL-P001`) and consecutive used
+filament IDs starting at 1. Export a separate single-plate project if necessary.
+An explicitly blank model ID (observed in an offline OrcaSlicer 2.5.5 CLI export)
+requires the exact stock X1 Carbon 0.4 nozzle project profile and matching
+filament metadata. A missing or conflicting ID is refused.
+Sparse IDs, mixed feeds, reused slots, multi-plate projects and ambiguous source
+metadata are refused. Checks do not prove G-code is safe or that the printer
+will honor the settings. Do not swap the card or operate another client while
+reviewing or starting. The final file read, permission check and MQTT command
+cannot be made atomic on the printer.
+
+The two authenticated module routes require a user with permission to operate
+this printer. They do not expose a generic `start_print` command, use a queue
+or submit on upload. The two-minute, single-use review is tied to that user,
+device, connection and printer evidence. Start rereads and hashes the file,
+checks fresh status and the chosen sources, and durably reserves one attempt
+before sending one `project_file`. Success requires a matching positive response,
+a fresh running job with the unique subtask name and new job ID, and the matching
+current job in Connect. This is a module operation, not a core command record.
+
+**Uncertain result? Do not retry.** Inspect the machine and Connect history.
+Closing the page cannot undo the start. Missing confirmation leaves a persistent
+block even on restart. Keep the module data with the installation and backups.
+Do not delete or restore an older journal to bypass a block. Recovery requires
+operator reconciliation; there is no automatic expiry or reset. The bounded
+journal also refuses new attempts after 4,096 confirmations per printer.
+
+The [X1C SD URL](https://github.com/greghesp/ha-bambulab/blob/ee13245f6f2a017e409fa9572bfbe254b20027ad/tests/pybambu/test_print_project_file.py)
+and [mapping conventions](https://github.com/ClusterM/open-bamboo-networking/blob/c32b01039541909ecfa9707e8cb582f1b980a107/research/08.08-print-abi.md)
+are based on public implementations and protocol notes, not vendor guarantees.
+In particular, acknowledgement, external feed and job naming behavior still
+need supervised testing on this firmware.
+
 ### X1 Carbon live camera
 
 **Off by default, independent of storage.** Starting with `0.3.0`, open **Panda Connect** over HTTPS, select
@@ -519,7 +577,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.6.0`, license
+- **Module identity:** short name `panda-connect`, version `0.7.0`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -537,7 +595,7 @@ Safari showed the standby illustration and Live button on both tabs without star
   exposed; `Filesystem` is exposed only by an eligible session.
 - **Module settings (`options`):** optional `timeout` (`duration`, default
   `15s`), `stale_after` (`duration`, default `2m0s`), `read_only_storage`,
-  `allow_uploads`, `allow_print_controls` and `live_camera` (all `bool`, default `false`), and
+  `allow_uploads`, `allow_print_controls`, `allow_print_dispatch` and `live_camera` (all `bool`, default `false`), and
   `native_camera` (string, empty by default). Unknown fields and
   non-positive durations are rejected. Diagnostics log only to stderr; stdout
   carries only the wire handshake and RPC stream.
@@ -547,8 +605,10 @@ Safari showed the standby illustration and Live button on both tabs without star
   and `ftps_port`) is rejected with `INVALID_CONFIG` before dialing.
 - **Manifest semantics note:** `module.yaml` requires `core: ">=0.1.0-beta.4"`
   and `core-driver.state`, `core-driver.capabilities`, `core-driver.ended`, `core-device.get`,
-  `core-access.check`, `core-camera.accept`, `core-driver.content` and
-  `core-driver.progress`. The non-sequential `core.feature.file_upload` baseline
+  `core-device.jobs`, `core-access.check`, `core-camera.accept`, `core-driver.content` and
+  `core-driver.progress`. The installer also asks for a persistent module data
+  directory (`needs.data`) for the dispatch journal, not a database or listener.
+  The non-sequential `core.feature.file_upload` baseline
   is also declared; beta.4 may report that baseline even when a session is not
   upload-eligible. Under `v0.1.0-beta.4`, manifest `egress` entries accept only a static
   `host` or a module-level `string`/`url` option, not per-endpoint
@@ -589,9 +649,9 @@ existing release directory, and writes:
 
 - `$OUT_DIR/panda-connect/module.yaml`
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
-- `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, native camera view, reader, upload client, player and English/German translations)
+- `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.6.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

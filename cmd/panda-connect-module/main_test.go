@@ -47,6 +47,9 @@ func TestModuleManifest(t *testing.T) {
 	if held.Name != bambu.X1CModuleName || held.Kind != manifest.KindDriver || held.Version != string(bambu.X1CModuleVersion) {
 		t.Fatalf("unexpected identity: name=%q kind=%q version=%q", held.Name, held.Kind, held.Version)
 	}
+	if !held.Needs.Data || held.Needs.Database || len(held.Needs.Listen) != 0 {
+		t.Fatalf("unexpected module needs: %+v", held.Needs)
+	}
 	if held.ContractMajor != wire.ProtocolMajor {
 		t.Fatalf("contract_major = %d, want %d", held.ContractMajor, wire.ProtocolMajor)
 	}
@@ -78,7 +81,7 @@ func TestModuleManifest(t *testing.T) {
 			caps = append(caps, req.Capability)
 		}
 	}
-	wantCaps := []string{"access.check", "camera.accept", "device.get", "driver.capabilities", "driver.content", "driver.ended", "driver.progress", "driver.state"}
+	wantCaps := []string{"access.check", "camera.accept", "device.get", "device.jobs", "driver.capabilities", "driver.content", "driver.ended", "driver.progress", "driver.state"}
 	if !reflect.DeepEqual(caps, wantCaps) {
 		t.Fatalf("required capabilities = %v, want %v", caps, wantCaps)
 	}
@@ -155,6 +158,7 @@ func TestModuleManifest(t *testing.T) {
 		{Key: "read_only_storage", Type: extension.OptionBool, Default: "false"},
 		{Key: "allow_uploads", Type: extension.OptionBool, Default: "false"},
 		{Key: "allow_print_controls", Type: extension.OptionBool, Default: "false"},
+		{Key: "allow_print_dispatch", Type: extension.OptionBool, Default: "false"},
 		{Key: "live_camera", Type: extension.OptionBool, Default: "false"},
 		{Key: "native_camera", Type: extension.OptionString, Default: ""},
 	}
@@ -245,6 +249,7 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 
 	// Bad settings must fail configure.
 	for _, bad := range []string{
+		`{"allow_print_dispatch":true}`, `{"allow_print_dispatch":"true"}`, `{"read_only_storage":true,"allow_print_dispatch":true}`,
 		`{"timeout":"bad"}`, `{"extra":1}`, `{"read_only_storage":"true"}`, `{"live_camera":1}`,
 	} {
 		_, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{Config: json.RawMessage(bad)})
@@ -254,7 +259,8 @@ func TestModuleSubprocessEndToEnd(t *testing.T) {
 	}
 	// Opting in must not enable a neighboring firmware version.
 	if _, err := conn.Call(t.Context(), wirerpc.MethodConfigure, wirerpc.Settings{
-		Config: json.RawMessage(`{"timeout":"2s","stale_after":"10s","read_only_storage":true}`),
+		Config: json.RawMessage(`{"timeout":"2s","stale_after":"10s","read_only_storage":true,"allow_print_dispatch":true}`),
+		Grants: &wirerpc.Grants{Data: t.TempDir()},
 	}); err != nil {
 		t.Fatalf("plugin.configure failed: %v", err)
 	}

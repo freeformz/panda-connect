@@ -89,7 +89,7 @@ func (c *X1CCameras) add(serial string, session *x1cCameraSession, release func(
 // UseCameras records the sessions this driver connects from now on. Call it before the first Connect.
 func (d *X1CMonitor) UseCameras(cameras *X1CCameras) { d.cameras = cameras }
 
-// RetireCameras permanently revokes camera streams, uploads and print controls but leaves monitoring connected.
+// RetireCameras permanently revokes camera streams, uploads, print controls and starts but leaves monitoring connected.
 // A replaced driver must be retired, as its sessions were opened under other settings.
 func (d *X1CMonitor) RetireCameras() { d.retireCameras() }
 

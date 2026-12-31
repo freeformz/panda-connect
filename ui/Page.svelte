@@ -4,6 +4,7 @@
   import { inspect, listPrinters, loadPreview } from './reader.js';
   import { readControls, sendControl } from './controls.js';
   import { uploadSlice } from './upload.js';
+  import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
   const id = $props.id();
@@ -58,8 +59,9 @@
   let controlStopConfirmation = $state('');
   let controlGeneration = 0;
   let controlBusy = $state(false);
+  let dispatchBusy = $state(false);
   const controlsReady = $derived(controlsSnapshot?.phase === 'ready');
-  const controlsActionReady = $derived(controlsReady && !controlBusy && !uploading && !refreshing);
+  const controlsActionReady = $derived(controlsReady && !controlBusy && !dispatchBusy && !uploading && !refreshing);
   const knownControlErrors = ['controlsTimeout', 'controlsUnavailable', 'controlsDisabled'];
 
   const visible = $derived.by(() => {
@@ -127,7 +129,7 @@
   function chooseUpload(event) {
     const [file] = event.currentTarget.files ?? [];
     event.currentTarget.value = '';
-    if (!file || !uploadInspection?.writable || !printer || uploading || controlBusy || refreshing || controlAction) return;
+    if (!file || !uploadInspection?.writable || !printer || uploading || controlBusy || dispatchBusy || refreshing || controlAction) return;
     uploadFile = file;
     uploadStatus = 'uploadConfirm';
     uploadPhase = '';
@@ -136,7 +138,7 @@
   }
 
   async function upload() {
-    if (!uploadFile || !printer || !uploadInspection?.writable || uploading || controlBusy || refreshing || controlAction
+    if (!uploadFile || !printer || !uploadInspection?.writable || uploading || controlBusy || dispatchBusy || refreshing || controlAction
         || host.signal.aborted) return;
     if (previewStatus === 'loadingPreview') select(selected);
     request = undefined;
@@ -279,7 +281,7 @@
   }
 
   function chooseControl(action) {
-    if (!controlsActionReady || !controlsSnapshot.available?.[action] || host.signal.aborted) return;
+    if (!controlsActionReady || dispatchBusy || !controlsSnapshot.available?.[action] || host.signal.aborted) return;
     controlAction = action;
     controlStopConfirmation = '';
   }
@@ -291,7 +293,7 @@
   }
 
   async function confirmControl() {
-    if (!controlsActionReady || !controlAction || host.signal.aborted) return;
+    if (!controlsActionReady || dispatchBusy || !controlAction || host.signal.aborted) return;
     if (controlAction === 'stop' && controlStopConfirmation !== 'stop') return;
     const displayed = controlsSnapshot;
     const generation = controlGeneration;
@@ -340,7 +342,7 @@
   }
 
   async function refresh(device, preserveUpload = false) {
-    if (host.signal.aborted || controlBusy || (!device && refreshing) || (uploading && !preserveUpload)) return;
+    if (host.signal.aborted || controlBusy || dispatchBusy || (!device && refreshing) || (uploading && !preserveUpload)) return;
     clearControls();
     // Every refresh, Retry included, stops the camera on purpose: the printer is revalidated before another Play.
     hideCamera();
@@ -440,7 +442,7 @@
     </div>
     <div class="controls">
       {#if printers.length > 1 || (printers.length && !printer)}
-        <select aria-label={t('printer')} disabled={uploading || controlBusy} onchange={(event) => refresh(printers[event.currentTarget.value])}>
+        <select aria-label={t('printer')} disabled={uploading || controlBusy || dispatchBusy} onchange={(event) => refresh(printers[event.currentTarget.value])}>
           {#if !printer}
             <option value="" disabled selected>{t('choosePrinter')}</option>
           {/if}
@@ -451,7 +453,7 @@
       {:else if printer}
         <bdi>{label(printer)}</bdi>
       {/if}
-      <button type="button" disabled={refreshing || uploading || controlBusy} onclick={() => refresh()}>
+      <button type="button" disabled={refreshing || uploading || controlBusy || dispatchBusy} onclick={() => refresh()}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M21 4v6h-6m6 0a9 9 0 1 0-2 8" />
         </svg>
@@ -474,13 +476,13 @@
         {#if controlsReady}
           <div class="control-actions" aria-label={t('printControlsActions')}>
             {#if controlsSnapshot.available.pause}
-              <button type="button" data-action="pause" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('pause')}>{t('pausePrint')}</button>
+              <button type="button" data-action="pause" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('pause')}>{t('pausePrint')}</button>
             {/if}
             {#if controlsSnapshot.available.resume}
-              <button type="button" data-action="resume" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('resume')}>{t('resumePrint')}</button>
+              <button type="button" data-action="resume" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('resume')}>{t('resumePrint')}</button>
             {/if}
             {#if controlsSnapshot.available.stop}
-              <button type="button" class="danger" data-action="stop" disabled={controlBusy || uploading || refreshing} onclick={() => chooseControl('stop')}>{t('stopPrint')}</button>
+              <button type="button" class="danger" data-action="stop" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('stop')}>{t('stopPrint')}</button>
             {/if}
           </div>
         {/if}
@@ -503,13 +505,17 @@
           {/if}
           <div class="control-confirm-actions">
             <button type="button" data-action="confirm" class="primary"
-              disabled={controlBusy || (controlAction === 'stop' && controlStopConfirmation !== 'stop')}
+              disabled={controlBusy || dispatchBusy || (controlAction === 'stop' && controlStopConfirmation !== 'stop')}
               onclick={confirmControl}>{t('controlConfirmButton')}</button>
-            <button type="button" data-action="cancel" disabled={controlBusy} onclick={cancelControl}>{t('uploadCancel')}</button>
+            <button type="button" data-action="cancel" disabled={controlBusy || dispatchBusy} onclick={cancelControl}>{t('uploadCancel')}</button>
           </div>
         </div>
       {/if}
     </section>
+  {/if}
+
+  {#if printer && selected && !uploading && !controlBusy && !controlAction && !refreshing}
+    <Dispatch host={host} printer={printer} file={selected} onLock={(locked) => (dispatchBusy = locked)} />
   {/if}
 
   {#if camera}
@@ -540,7 +546,7 @@
           <p>{t('uploadStockPicker')}</p>
           <p>{t('uploadLimit')}</p>
         </div>
-        {#if uploadInspection?.writable && !uploading && !controlBusy && !controlAction && uploadStatus !== 'uploadConfirm'}
+        {#if uploadInspection?.writable && !uploading && !controlBusy && !dispatchBusy && !controlAction && uploadStatus !== 'uploadConfirm'}
           <label class="picker">
             <input type="file" accept=".3mf" onchange={chooseUpload} />
             {t('uploadChoose')}
@@ -573,7 +579,7 @@
     <div class="notice panel">
       <p role="status">{t(status)}</p>
       {#if errors.includes(status)}
-        <button type="button" disabled={controlBusy || refreshing || uploading} onclick={() => refresh()}>{t('retry')}</button>
+        <button type="button" disabled={controlBusy || dispatchBusy || refreshing || uploading} onclick={() => refresh()}>{t('retry')}</button>
       {/if}
     </div>
   {:else if files.length}
@@ -599,7 +605,8 @@
           <div class="list" role="radiogroup" aria-label={t('files')}>
             {#each visible as file (file.path)}
               <label class:current={selected === file}>
-                <input type="radio" name={id} checked={selected === file} onchange={() => select(file)} />
+                <input type="radio" name={id} checked={selected === file} disabled={dispatchBusy || uploading || controlBusy}
+                  onchange={() => select(file)} />
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 2 2 7l10 5 10-5L12 2ZM2 12l10 5 10-5M2 17l10 5 10-5" />
                 </svg>
@@ -631,7 +638,7 @@
             {:else if previewStatus}
               <p>{t(previewStatus)}</p>
             {:else}
-              <button type="button" class="primary" disabled={uploading} onclick={preview} aria-describedby="{id}-cost">
+              <button type="button" class="primary" disabled={uploading || dispatchBusy} onclick={preview} aria-describedby="{id}-cost">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <rect x="3" y="3" width="18" height="18" rx="2" />
                   <circle cx="8.5" cy="8.5" r="1.5" />

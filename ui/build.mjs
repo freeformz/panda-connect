@@ -26,14 +26,17 @@ async function compileSvelte(file) {
 
 const pageSource = await compileSvelte('Page.svelte');
 const cameraViewSource = await compileSvelte('camera-view.svelte');
+const dispatchViewSource = await compileSvelte('Dispatch.svelte');
 const reader = await readFile(source('reader.js'));
 const upload = await readFile(source('upload.js'));
 const camera = await readFile(source('camera.js'));
 const controls = await readFile(source('controls.js'));
+const dispatch = await readFile(source('dispatch.js'));
+const dispatchView = versionImport(dispatchViewSource, 'dispatch.js', dispatch);
 const page = versionImport(
-  versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload), 'camera.js', camera),
-  'controls.js', controls,
-);
+  versionImport(versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload), 'camera.js', camera),
+    'controls.js', controls),
+  'dispatch-view.js', dispatchView);
 const cameraView = versionImport(cameraViewSource, 'camera.js', camera);
 const index = versionImport(versionImport(await readFile(source('index.js'), 'utf8'), 'page.js', page),
   'camera-view.js', cameraView);
@@ -44,6 +47,8 @@ await writeFile(new URL('reader.js', dist), reader);
 await writeFile(new URL('upload.js', dist), upload);
 await writeFile(new URL('camera.js', dist), camera);
 await writeFile(new URL('controls.js', dist), controls);
+await writeFile(new URL('dispatch.js', dist), dispatch);
+await writeFile(new URL('dispatch-view.js', dist), dispatchView);
 await writeFile(new URL('page.js', dist), page);
 await writeFile(new URL('camera-view.js', dist), cameraView);
 await writeFile(new URL('index.js', dist), index);
