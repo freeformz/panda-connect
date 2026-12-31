@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
-  import { inspect, listPrinters, loadPreview } from './reader.js';
+  import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
   import { readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
   import Dispatch from './dispatch-view.js';
@@ -9,7 +9,6 @@
   let { host } = $props();
   const id = $props.id();
   const t = (key, params) => host.t(key, params);
-  const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const errors = ['forbidden', 'disabled', 'offline', 'noCard', 'unsupported', 'unavailable', 'timeout', 'changed',
     'listingTooLarge'];
   const uploadErrors = ['uploadInvalid', 'uploadCollision', 'uploadUnavailable', 'uploadForbidden', 'uploadFailed',
@@ -24,7 +23,7 @@
   let files = $state.raw([]);
   let selected = $state.raw(null);
   let query = $state('');
-  let sort = $state('nameAsc');
+  let sort = $state('dateDesc');
   let status = $state('');
   const refreshing = $derived(status === 'loadingPrinters' || status === 'loadingFiles');
   let previewStatus = $state('');
@@ -69,11 +68,8 @@
 
   const visible = $derived.by(() => {
     const text = query.trim().normalize().toLowerCase();
-    return files.filter((file) => file.name.normalize().toLowerCase().includes(text)).sort((a, b) => {
-      if (sort === 'sizeDesc' && a.size !== b.size) return b.size - a.size;
-      if (sort === 'sizeAsc' && a.size !== b.size) return a.size - b.size;
-      return names.compare(a.name, b.name) * (sort === 'nameDesc' ? -1 : 1);
-    });
+    return files.filter((file) => file.name.normalize().toLowerCase().includes(text))
+      .sort((a, b) => compareSlices(a, b, sort));
   });
 
   function size(bytes) {
@@ -630,7 +626,7 @@
           <div class="filters">
             <input type="search" aria-label={t('search')} placeholder={t('search')} value={query} oninput={search} />
             <select aria-label={t('sort')} bind:value={sort}>
-              {#each ['nameAsc', 'nameDesc', 'sizeDesc', 'sizeAsc'] as key}
+              {#each ['dateDesc', 'dateAsc', 'nameAsc', 'nameDesc', 'sizeDesc', 'sizeAsc'] as key}
                 <option value={key}>{t(key)}</option>
               {/each}
             </select>

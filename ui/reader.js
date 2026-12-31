@@ -2,6 +2,7 @@
 const header = { 'Cache-Control': 'no-cache, no-store' };
 const maxArchive = 16 << 20;
 const maxPNG = 512 << 10;
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 class ReadError extends Error {
   constructor(code) {
@@ -102,6 +103,24 @@ export async function listPrinters(host, signal) {
       if (!page.items.length) fail();
     }
   });
+}
+
+export function compareSlices(a, b, sort) {
+  if (sort === 'dateDesc' || sort === 'dateAsc') {
+    const aDate = a.modified;
+    const bDate = b.modified;
+    if (aDate === undefined && bDate !== undefined) return 1;
+    if (aDate !== undefined && bDate === undefined) return -1;
+    if (aDate !== bDate) {
+      // Validated timestamps are canonical UTC at whole seconds, so their strings sort chronologically.
+      const order = aDate < bDate ? -1 : 1;
+      return sort === 'dateDesc' ? -order : order;
+    }
+    return names.compare(a.name, b.name);
+  }
+  if (sort === 'sizeDesc' && a.size !== b.size) return b.size - a.size;
+  if (sort === 'sizeAsc' && a.size !== b.size) return a.size - b.size;
+  return names.compare(a.name, b.name) * (sort === 'nameDesc' ? -1 : 1);
 }
 
 function validSlice({ name, path, size, modified }) {

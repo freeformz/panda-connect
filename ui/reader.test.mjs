@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import test from 'node:test';
-import { inspect, listPrinters, listSlices, loadPreview } from './reader.js';
+import { compareSlices, inspect, listPrinters, listSlices, loadPreview } from './reader.js';
 
 const id = '12222222-3333-4444-8555-666666666666';
 const other = '22222222-3333-4444-8555-666666666666';
@@ -58,6 +58,22 @@ function refused(code, status = 409, detail = 'sensitive') {
 function rejects(promise, code) {
   return assert.rejects(promise, { name: 'Error', code, message: code });
 }
+
+test('sorts by name, size or date with natural ties and undated files last for both date directions', () => {
+  const files = [
+    { name: 'job 10.gcode.3mf', size: 30, modified: '2025-01-01T00:00:00Z' },
+    { name: 'job 2.gcode.3mf', size: 10, modified: '2025-01-02T00:00:00Z' },
+    { name: 'job 1.gcode.3mf', size: 20, modified: '2025-01-02T00:00:00Z' },
+    { name: 'undated.gcode.3mf', size: 40 },
+  ];
+  const order = key => [...files].sort((a, b) => compareSlices(a, b, key)).map(f => files.indexOf(f));
+  assert.deepEqual(order('dateDesc'), [2, 1, 0, 3]);
+  assert.deepEqual(order('dateAsc'), [0, 2, 1, 3]);
+  assert.deepEqual(order('nameAsc'), [2, 1, 0, 3]);
+  assert.deepEqual(order('nameDesc'), [3, 0, 1, 2]);
+  assert.deepEqual(order('sizeAsc'), [1, 2, 0, 3]);
+  assert.deepEqual(order('sizeDesc'), [3, 0, 2, 1]);
+});
 
 test('enumerates authorized pages independently of the fleet store, matches this installed driver only', async () => {
   const offline = { ...device, id: other, connected: false, actions: ['observe'] };

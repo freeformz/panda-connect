@@ -36,6 +36,8 @@
   "fileSize": "{number} {unit}",
   "search": "Search files",
   "sort": "Sort by",
+  "dateDesc": "Date: most recent first",
+  "dateAsc": "Date: oldest first",
   "nameAsc": "Name: A–Z",
   "nameDesc": "Name: Z–A",
   "sizeDesc": "Size: largest first",
