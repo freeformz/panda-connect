@@ -4,6 +4,7 @@
 
   let { host, printer, file, blocked = false, onLock = () => {}, onStarted = () => {} } = $props();
   const t = (key, params) => host.t(key, params);
+  const defaultOptions = () => ({ timelapse: false, bed_leveling: true, flow_calibration: false });
   let snapshot = $state.raw(null);
   let review = $state.raw(null);
   let status = $state('');
@@ -11,6 +12,7 @@
   let clearBed = $state(false);
   let reviewExpired = $state(false);
   let selections = $state({});
+  let options = $state.raw(defaultOptions());
   let expiryTimer;
   let generation = 0;
   let request;
@@ -30,6 +32,12 @@
     return t('fileSize', { number: Math.round(bytes * 100) / 100, unit: units[unit] });
   };
 
+  // The build plate confirmation applies to the choices shown when it was ticked.
+  function setOption(key, checked) {
+    options = { ...options, [key]: checked };
+    clearBed = false;
+  }
+
   function cancel() {
     if (busy) return;
     request?.abort();
@@ -41,6 +49,7 @@
     status = '';
     clearBed = false;
     selections = {};
+    options = defaultOptions();
   }
 
   async function load() {
@@ -59,6 +68,7 @@
     reviewExpired = false;
     clearBed = false;
     selections = {};
+    options = defaultOptions();
     clearTimeout(expiryTimer);
     expiryTimer = undefined;
     status = 'dispatchChecking';
@@ -101,9 +111,11 @@
         status = 'dispatchExpired';
         clearBed = false;
         selections = {};
+        options = defaultOptions();
       }, 120_000);
       selections = Object.fromEntries(result.slice.filaments.map(filament => [filament.id, '']));
       clearBed = false;
+      options = defaultOptions();
       status = '';
     } catch (error) {
       if (signal.aborted || current !== generation) return;
@@ -121,6 +133,7 @@
     const currentPrinter = printer;
     const currentReview = review;
     const choices = used.map(({ id }) => ({ id, source: selections[id] }));
+    const chosen = { ...options };
     const before = snapshot;
     snapshot = null;
     // A start attempt consumes this review even when the result is uncertain. It can never be resent.
@@ -130,6 +143,7 @@
     reviewExpired = true;
     clearBed = false;
     selections = {};
+    options = defaultOptions();
     const current = ++generation;
     request?.abort();
     request = new AbortController();
@@ -138,7 +152,7 @@
     onLock(true);
     status = 'dispatchStarting';
     try {
-      const result = await startDispatch(host, currentPrinter, currentReview, choices, before, signal);
+      const result = await startDispatch(host, currentPrinter, currentReview, choices, chosen, before, signal);
       if (signal.aborted || current !== generation) return;
       status = 'dispatchStarted';
       onStarted();
@@ -215,17 +229,31 @@
           <div><dt>{t('dispatchPlate')}</dt><dd>{review.slice.plate}</dd></div>
           <div><dt>{t('dispatchNozzle')}</dt><dd>{review.slice.nozzle}</dd></div>
         </dl>
-        <div class="dispatch-settings">
-          <h3>{t('dispatchSettings')}</h3>
+        <fieldset class="dispatch-settings">
+          <legend>{t('dispatchSettings')}</legend>
+          <div class="dispatch-options">
+            <label>
+              <input type="checkbox" data-dispatch-timelapse disabled={busy} checked={options.timelapse}
+                onchange={(event) => setOption('timelapse', event.currentTarget.checked)} />
+              <span>{t('dispatchTimelapse')}</span>
+            </label>
+            <label>
+              <input type="checkbox" data-dispatch-leveling disabled={busy} checked={options.bed_leveling}
+                onchange={(event) => setOption('bed_leveling', event.currentTarget.checked)} />
+              <span>{t('dispatchLeveling')}</span>
+            </label>
+            <label>
+              <input type="checkbox" data-dispatch-flow disabled={busy} checked={options.flow_calibration}
+                onchange={(event) => setOption('flow_calibration', event.currentTarget.checked)} />
+              <span>{t('dispatchFlow')}</span>
+            </label>
+          </div>
           <dl>
-            <div><dt>{t('dispatchBedAuto')}</dt><dd>{t('dispatchOn')}</dd></div>
-            <div><dt>{t('dispatchLeveling')}</dt><dd>{t('dispatchOn')}</dd></div>
-            <div><dt>{t('dispatchTimelapse')}</dt><dd>{t('dispatchOff')}</dd></div>
-            <div><dt>{t('dispatchFlow')}</dt><dd>{t('dispatchOff')}</dd></div>
+            <div><dt>{t('dispatchBedType')}</dt><dd>{t('dispatchAuto')}</dd></div>
             <div><dt>{t('dispatchVibration')}</dt><dd>{t('dispatchOff')}</dd></div>
             <div><dt>{t('dispatchLayerInspection')}</dt><dd>{t('dispatchOff')}</dd></div>
           </dl>
-        </div>
+        </fieldset>
         <p class="dispatch-reminder">{t('dispatchReminder')}</p>
         <div class="dispatch-sources">
           <h3>{t('dispatchSources')}</h3>
@@ -267,7 +295,7 @@
   .dispatch-sources small::before { display: inline-block; content: ''; width: .85rem; height: .85rem;
     vertical-align: middle; border: 1px solid #888; border-radius: 50%; background: var(--filament-color); margin-right: .35rem; }
   .dispatch h2, .dispatch h3, .dispatch p, .dispatch dl { margin: 0; }
-  .dispatch h3 { font-size: .95rem; margin-bottom: .5rem; }
+  .dispatch h3, .dispatch legend { font-size: .95rem; font-weight: 700; margin-bottom: .5rem; }
   .dispatch-status { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .65rem !important; }
   .dispatch-review { margin-top: .8rem; border-top: var(--line, 1px solid #8886); padding-top: .8rem; }
   dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .5rem 1rem; }
@@ -275,6 +303,10 @@
   dd { margin: 0; overflow-wrap: anywhere; }
   code { font-size: .8rem; word-break: break-all; }
   .dispatch-settings, .dispatch-reminder, .dispatch-sources { margin-top: 1rem; }
+  .dispatch-settings { min-width: 0; border: 0; padding: 0; margin-inline: 0; margin-bottom: 0; }
+  .dispatch legend { padding: 0; }
+  .dispatch-options { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-bottom: .5rem; }
+  .dispatch-options label { display: flex; align-items: center; gap: .5rem; min-height: 2rem; cursor: pointer; }
   .dispatch-reminder { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .dispatch-sources label { display: grid; grid-template-columns: minmax(8rem, 1fr) auto minmax(8rem, 12rem); align-items: center; gap: .6rem; padding: .35rem 0; }
   .dispatch-sources small { color: var(--muted-foreground, inherit); }

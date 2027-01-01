@@ -494,11 +494,19 @@ private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independen
    order. The external spool is a separate single-filament choice only when the
    printer explicitly reports that feed and its material. Materials must match;
    verify colors and the actual spools yourself. No mapping is preselected.
-3. Verify the slice is trusted, the bed is clear, the correct plate is installed
-   and the physical sources match. Bed type is automatic and bed leveling is
-   requested. Timelapse, flow and vibration calibration, and layer inspection
-   are not requested. Confirm that the build plate is clear and ready, then choose
-   **Start print** once. Selecting a source or checking the box never starts a print.
+3. Choose **Time lapse** (off), **Bed leveling** (on) and **Flow calibration**
+   (off) for this print. Each review starts with these defaults. The printer
+   decides whether it can run a requested calibration or record a time lapse
+   for the slice. Plate type stays automatic; vibration calibration and layer
+   inspection stay off.
+4. Verify the slice is trusted, the bed is clear, the correct plate is installed
+   and the physical sources match. Confirm that the build plate is clear and
+   ready, then choose **Start print** once. Changing a print option clears
+   the confirmation. No checkbox, source selection or upload starts a print.
+
+Since `0.7.7` the final start request must include all three boolean options.
+Reload an older page before reviewing. The driver sends explicit on/off values
+for leveling and flow, not the automatic mode (see [Bambu Studio's print settings](https://github.com/bambulab/BambuStudio/blob/613ba466542f049150998e17ebfb76cb03311863/src/slic3r/GUI/SelectMachine.cpp#L3822)).
 
 Only single-plate, single-nozzle 0.4 mm slices are supported. Use the upload
 filename and archive limits. The G-code member, model and slice metadata must
@@ -613,7 +621,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.6`, license
+- **Module identity:** short name `panda-connect`, version `0.7.7`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -687,7 +695,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.6.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.7.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

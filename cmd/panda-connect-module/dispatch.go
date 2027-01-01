@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/prusa3d/prusa-connect/sdk/accessapi"
 	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
@@ -199,7 +200,8 @@ func walkDispatchJSON(decoder *json.Decoder, depth int) bool {
 			for decoder.More() {
 				keyToken, err := decoder.Token()
 				key, ok := keyToken.(string)
-				if err != nil || !ok || strings.ToLower(key) != key {
+				// ASCII only: the decoder also folds some non-ASCII letters onto field names, such as a long s.
+				if err != nil || !ok || !lowerASCII(key) {
 					return false
 				}
 				if _, exists := seen[key]; exists {
@@ -221,6 +223,15 @@ func walkDispatchJSON(decoder *json.Decoder, depth int) bool {
 			end, err := decoder.Token()
 			return err == nil && end == json.Delim(']')
 		case '}', ']':
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(key string) bool {
+	for _, r := range key {
+		if r > unicode.MaxASCII || unicode.IsUpper(r) {
 			return false
 		}
 	}
@@ -443,7 +454,7 @@ func dispatchEmptyState(raw json.RawMessage) bool {
 
 func validDispatchStart(start x1cdispatch.Start) bool {
 	if !validLowerHex(start.Token, 32) || !validLowerHex(start.SHA256, 64) || start.Plate < 1 || start.Confirm != "start" ||
-		len(start.Selections) == 0 || len(start.Selections) > 8 {
+		len(start.Selections) == 0 || len(start.Selections) > 8 || start.Options == nil {
 		return false
 	}
 	seen := make(map[int]struct{}, len(start.Selections))

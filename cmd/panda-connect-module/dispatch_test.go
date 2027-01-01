@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +45,7 @@ func (a dispatchTestAccess) Check(context.Context, accessapi.CheckParams) (acces
 type dispatchTestDispatcher struct {
 	confirmed bool
 	target    x1cdispatch.Target
+	starts    []x1cdispatch.Start
 }
 
 func (d *dispatchTestDispatcher) Review(_ context.Context, target x1cdispatch.Target, _ string) (x1cdispatch.Review, error) {
@@ -50,7 +53,8 @@ func (d *dispatchTestDispatcher) Review(_ context.Context, target x1cdispatch.Ta
 	return x1cdispatch.Review{Token: "0123456789abcdef0123456789abcdef"}, nil
 }
 
-func (d *dispatchTestDispatcher) Start(ctx context.Context, target x1cdispatch.Target, _ x1cdispatch.Start) (x1cdispatch.Result, error) {
+func (d *dispatchTestDispatcher) Start(ctx context.Context, target x1cdispatch.Target, start x1cdispatch.Start) (x1cdispatch.Result, error) {
+	d.starts = append(d.starts, start)
 	d.confirmed = target.ConfirmJob(ctx, "printer-job-7")
 	if !d.confirmed {
 		return x1cdispatch.Result{}, x1cdispatch.ErrUncertain
@@ -130,7 +134,7 @@ func TestDispatchStartConfirmsNewHostJob(t *testing.T) {
 	dispatcher := &dispatchTestDispatcher{}
 	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
 	request := dispatchTestRequest(t, http.MethodPost, "/dispatch/123e4567-e89b-42d3-a456-426614174000/start",
-		`{"token":"0123456789abcdef0123456789abcdef","sha256":"`+strings.Repeat("0123456789abcdef", 4)+`","plate":1,"selections":[{"id":1,"source":"external"}],"confirm":"start"}`)
+		`{"token":"0123456789abcdef0123456789abcdef","sha256":"`+strings.Repeat("0123456789abcdef", 4)+`","plate":1,"selections":[{"id":1,"source":"external"}],"options":{"timelapse":false,"bed_leveling":true,"flow_calibration":false},"confirm":"start"}`)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK || !dispatcher.confirmed {
@@ -149,7 +153,7 @@ func TestDispatchHostProjection(t *testing.T) {
 			t.Errorf("HMS %s eligibility", tc.hms)
 		}
 	}
-	for _, raw := range []string{`{"path":"first","Path":"second"}`, `{"selections":[{"id":1,"ID":2}]}`} {
+	for _, raw := range []string{`{"path":"first","Path":"second"}`, `{"selections":[{"id":1,"ID":2}]}`, `{"optionſ":{}}`} {
 		if validJSONObject([]byte(raw)) {
 			t.Fatal("accepted conflicting aliases")
 		}
@@ -287,5 +291,120 @@ func TestDispatchStoppedNeverCarriesAcrossStates(t *testing.T) {
 	}
 	if sameDispatchDevice(stopped, other) || sameDispatchDevice(stopped, idle) || sameDispatchDevice(idle, stopped) {
 		t.Fatal("STOPPED carried across states or jobs")
+	}
+}
+
+// dispatchTestStart posts one otherwise valid start whose members before "confirm" end with the given text.
+func dispatchTestStart(t *testing.T, options string) (*dispatchTestDispatcher, int) {
+	t.Helper()
+	devices := &dispatchTestDevices{device: dispatchTestDevice(), jobs: []deviceapi.Jobs{{}, {}, {Current: &deviceapi.Job{
+		ID: "host-job-7", DeviceJobID: "printer-job-7", State: "PRINTING",
+	}}}}
+	dispatcher := &dispatchTestDispatcher{}
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost,
+		"/dispatch/123e4567-e89b-42d3-a456-426614174000/start",
+		`{"token":"0123456789abcdef0123456789abcdef","sha256":"`+strings.Repeat("0123456789abcdef", 4)+
+			`","plate":1,"selections":[{"id":1,"source":"external"}],`+options+`"confirm":"start"}`))
+	return dispatcher, recorder.Code
+}
+
+func TestDispatchStartPassesEveryOptionCombination(t *testing.T) {
+	for bits := range 8 {
+		want := x1cdispatch.Options{Timelapse: bits&1 != 0, BedLeveling: bits&2 != 0, FlowCalibration: bits&4 != 0}
+		dispatcher, code := dispatchTestStart(t, fmt.Sprintf(`"options":{"timelapse":%t,"bed_leveling":%t,"flow_calibration":%t},`,
+			want.Timelapse, want.BedLeveling, want.FlowCalibration))
+		if code != http.StatusOK || len(dispatcher.starts) != 1 {
+			t.Fatalf("%+v: status %d, starts %d", want, code, len(dispatcher.starts))
+		}
+		if got := dispatcher.starts[0].Options; got == nil || *got != want {
+			t.Errorf("got %+v; want %+v", got, want)
+		}
+	}
+}
+
+func TestDispatchStartRefusesAnyOtherOptions(t *testing.T) {
+	const valid = `{"timelapse":false,"bed_leveling":true,"flow_calibration":false}`
+	cases := map[string]string{
+		"stale browser": ``, "null": `"options":null,`, "empty": `"options":{},`, "array": `"options":[false,true,false],`,
+		"boolean": `"options":true,`, "string": `"options":"",`,
+		"twice": `"options":` + valid + `,"options":` + valid + `,`, "alias": `"optionſ":` + valid + `,`,
+		"second alias": `"options":` + valid + `,"optionſ":` + valid + `,`, "capital": `"Options":` + valid + `,`,
+		"raw field": `"options":` + valid + `,"flow_cali":true,`,
+	}
+	for name, body := range map[string]string{
+		"no timelapse":   `"bed_leveling":true,"flow_calibration":false`,
+		"no leveling":    `"timelapse":false,"flow_calibration":false`,
+		"no flow":        `"timelapse":false,"bed_leveling":true`,
+		"extra":          `"timelapse":false,"bed_leveling":true,"flow_calibration":false,"vibration_cali":false`,
+		"renamed":        `"timelapse":false,"bed_leveling":true,"flow_cali":false`,
+		"null value":     `"timelapse":null,"bed_leveling":true,"flow_calibration":false`,
+		"number value":   `"timelapse":false,"bed_leveling":1,"flow_calibration":false`,
+		"string value":   `"timelapse":false,"bed_leveling":true,"flow_calibration":"false"`,
+		"object value":   `"timelapse":{},"bed_leveling":true,"flow_calibration":false`,
+		"duplicate key":  `"timelapse":false,"timelapse":true,"bed_leveling":true,"flow_calibration":false`,
+		"capital key":    `"Timelapse":false,"bed_leveling":true,"flow_calibration":false`,
+		"non-ASCII key":  `"timelapſe":false,"bed_leveling":true,"flow_calibration":false`,
+		"extra same key": `"timelapse":false,"bed_leveling":true,"flow_calibration":false,"timelapse":false`,
+	} {
+		cases[name] = `"options":{` + body + `},`
+	}
+	for name, options := range cases {
+		dispatcher, code := dispatchTestStart(t, options)
+		if code != http.StatusBadRequest || len(dispatcher.starts) != 0 {
+			t.Errorf("%s: status %d, starts %d", name, code, len(dispatcher.starts))
+		}
+	}
+}
+
+func TestDispatchFragmentRequiresOptions(t *testing.T) {
+	camera, err := cameraFragment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := dispatchFragment(camera)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routesapi.ParseFragment(raw); err != nil {
+		t.Fatal(err)
+	}
+	type optionsSchema struct {
+		Required             []string                     `json:"required"`
+		Properties           map[string]map[string]string `json:"properties"`
+		AdditionalProperties any                          `json:"additionalProperties"`
+	}
+	type content struct {
+		Schema struct {
+			Required   []string `json:"required"`
+			Properties struct {
+				Options optionsSchema `json:"options"`
+			} `json:"properties"`
+		} `json:"schema"`
+	}
+	var document struct {
+		Paths map[string]struct {
+			Post struct {
+				RequestBody struct {
+					Content map[string]content `json:"content"`
+				} `json:"requestBody"`
+			} `json:"post"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatal(err)
+	}
+	schema := document.Paths["/dispatch/{device}/start"].Post.RequestBody.Content["application/json"].Schema
+	options := schema.Properties.Options
+	keys := []string{"timelapse", "bed_leveling", "flow_calibration"}
+	if !slices.Contains(schema.Required, "options") || !slices.Equal(options.Required, keys) ||
+		len(options.Properties) != len(keys) || options.AdditionalProperties != false {
+		t.Fatalf("start schema = %+v", schema)
+	}
+	for _, key := range keys {
+		if options.Properties[key]["type"] != "boolean" {
+			t.Errorf("%s is not a boolean", key)
+		}
 	}
 }

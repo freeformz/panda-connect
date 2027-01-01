@@ -10,7 +10,8 @@ import (
 
 // x1cProjectFile encodes the X1 Carbon SD-root convention, not the H3C FTP address or rack offsets.
 // Neither the path inside the archive nor any MQTT field can be supplied verbatim by the browser.
-func x1cProjectFile(name string, plate int, mapping x1cdispatch.Mapping, sequence, subtask string) ([]byte, error) {
+func x1cProjectFile(name string, plate int, mapping x1cdispatch.Mapping, options x1cdispatch.Options,
+	sequence, subtask string) ([]byte, error) {
 	if !x1cupload.ValidName(name) || plate < 1 || sequence == "" || subtask == "" {
 		return nil, errDispatchRefused
 	}
@@ -47,12 +48,22 @@ func x1cProjectFile(name string, plate int, mapping x1cdispatch.Mapping, sequenc
 		}
 		detail[0] = tray{Unit: 255, Slot: 0}
 	}
+	// The printer takes bed leveling and flow calibration in a boolean and an integer form; keep each pair in step.
+	leveling, flow := 0, 0
+	if options.BedLeveling {
+		leveling = 1
+	}
+	if options.FlowCalibration {
+		flow = 1
+	}
 	return json.Marshal(map[string]any{"print": map[string]any{
 		"command": "project_file", "sequence_id": sequence, "subtask_name": subtask,
 		"param": "Metadata/plate_" + strconv.Itoa(plate) + ".gcode", "file": name, "url": "file:///sdcard/" + name,
 		"project_id": "0", "profile_id": "0", "task_id": "0", "subtask_id": "0",
 		"use_ams": mapping.UseAMS, "ams_mapping": flat, "ams_mapping2": detail,
-		"bed_type": "auto", "timelapse": false, "bed_leveling": true, "auto_bed_leveling": 1,
-		"flow_cali": false, "extrude_cali_flag": 0, "vibration_cali": false, "layer_inspect": false,
+		"bed_type": "auto", "timelapse": options.Timelapse,
+		"bed_leveling": options.BedLeveling, "auto_bed_leveling": leveling,
+		"flow_cali": options.FlowCalibration, "extrude_cali_flag": flow,
+		"vibration_cali": false, "layer_inspect": false,
 	}})
 }

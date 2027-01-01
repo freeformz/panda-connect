@@ -258,6 +258,15 @@ function validSelections(review, selections) {
     });
 }
 
+// Copy the only three operator choices into a new object. Anything missing, extra or non-boolean is refused.
+function printOptions(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || Object.keys(options).length !== 3
+      || !['timelapse', 'bed_leveling', 'flow_calibration'].every(key => Object.hasOwn(options, key))) return undefined;
+  const { timelapse, bed_leveling, flow_calibration } = options;
+  if ([timelapse, bed_leveling, flow_calibration].some(value => typeof value !== 'boolean')) return undefined;
+  return { timelapse, bed_leveling, flow_calibration };
+}
+
 function validResult(value) {
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => key === 'job_id')
     && typeof value.job_id === 'string'
@@ -265,6 +274,8 @@ function validResult(value) {
 }
 
 function samePrinterSnapshot(before, after) {
+  // A printer can reuse a job ID. The host row must still be the one we reviewed.
+  if (before?.state?.['/state'] === 'STOPPED' && before.jobs?.last?.id !== after?.jobs?.last?.id) return false;
   const beforeActions = before?.device?.actions;
   const afterActions = after?.device?.actions;
   return after?.eligible && before?.device?.id === after?.device?.id
@@ -276,12 +287,14 @@ function samePrinterSnapshot(before, after) {
 }
 
 /** Publish once, then verify a newly reported current device_job_id. Never retries the POST. */
-export async function startDispatch(host, printer, review, selections, before, signal) {
+export async function startDispatch(host, printer, review, selections, options, before, signal) {
+  const chosen = printOptions(options);
   if (!validReview(review, review?.path, review?.size) || !reviewPath.test(review.path)
-      || !validSelections(review, selections) || !before?.eligible) fail('dispatchUnsafe');
+      || !validSelections(review, selections) || !chosen || !before?.eligible) fail('dispatchUnsafe');
   const fresh = await readDispatchSnapshot(host, printer, signal);
   if (!samePrinterSnapshot(before, fresh)) fail('dispatchUnsafe');
-  const body = { token: review.token, sha256: review.sha256, plate: review.slice.plate, selections, confirm: 'start' };
+  const body = { token: review.token, sha256: review.sha256, plate: review.slice.plate, selections,
+    options: chosen, confirm: 'start' };
   let result;
   try {
     result = await post(host, printer, startOperation, body, signal, true);

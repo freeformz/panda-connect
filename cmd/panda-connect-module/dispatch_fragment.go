@@ -53,6 +53,10 @@ func dispatchStartPath() map[string]any {
 		"id":     map[string]any{"type": "integer", "minimum": 1, "maximum": 8},
 		"source": map[string]any{"type": "string", "pattern": `^(A[1-4]|B[1-4]|external)$`},
 	}, "required": []string{"id", "source"}, "additionalProperties": false}
+	boolean := map[string]any{"type": "boolean"}
+	options := map[string]any{"type": "object", "properties": map[string]any{
+		"timelapse": boolean, "bed_leveling": boolean, "flow_calibration": boolean,
+	}, "required": []string{"timelapse", "bed_leveling", "flow_calibration"}, "additionalProperties": false}
 	return map[string]any{"post": map[string]any{
 		"operationId": "startPandaConnectDispatch",
 		"summary":     "Start a reviewed X1 Carbon print",
@@ -67,8 +71,10 @@ func dispatchStartPath() map[string]any {
 				"sha256":     map[string]any{"type": "string", "pattern": `^[0-9a-f]{64}$`},
 				"plate":      map[string]any{"type": "integer", "minimum": 1},
 				"selections": map[string]any{"type": "array", "minItems": 1, "maxItems": 8, "items": selection},
+				"options":    options,
 				"confirm":    map[string]any{"type": "string", "const": "start"},
-			}, "required": []string{"token", "sha256", "plate", "selections", "confirm"}, "additionalProperties": false,
+			}, "required": []string{"token", "sha256", "plate", "selections", "options", "confirm"},
+			"additionalProperties": false,
 		}),
 		"responses": dispatchResponses(map[string]any{
 			"$ref": "#/components/schemas/Result",

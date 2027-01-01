@@ -225,7 +225,8 @@ func (e *x1cDispatchEngine) reply(frame []byte, at time.Time) {
 	p.settle(!p.ack)
 }
 
-func (e *x1cDispatchEngine) publish(ctx context.Context, s *Session, generation uint64, name string, plate int, mapping x1cdispatch.Mapping) (x1cdispatch.Result, error) {
+func (e *x1cDispatchEngine) publish(ctx context.Context, s *Session, generation uint64, name string, plate int,
+	mapping x1cdispatch.Mapping, options x1cdispatch.Options) (x1cdispatch.Result, error) {
 	uncertain := x1cdispatch.ErrUncertain
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -234,7 +235,7 @@ func (e *x1cDispatchEngine) publish(ctx context.Context, s *Session, generation 
 		return x1cdispatch.Result{}, uncertain
 	}
 	p := &x1cDispatchPending{sequence: strconv.FormatUint(s.sequence.Add(1), 10), expectedSubtask: "panda-" + marker, done: make(chan struct{})}
-	frame, err := x1cProjectFile(name, plate, mapping, p.sequence, p.expectedSubtask)
+	frame, err := x1cProjectFile(name, plate, mapping, options, p.sequence, p.expectedSubtask)
 	if err != nil {
 		return x1cdispatch.Result{}, err
 	}

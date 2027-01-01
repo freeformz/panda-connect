@@ -171,10 +171,12 @@ func (d *X1CMonitor) Start(ctx context.Context, t x1cdispatch.Target, request x1
 	err := d.withDispatch(ctx, t, func(ctx context.Context, a *dispatchSession) error {
 		r := a.review
 		if t.ConfirmJob == nil || r == nil || request.Confirm != "start" || r.principal != t.Principal || r.device != t.DeviceID || r.epoch != t.Epoch ||
-			request.Token != r.file.Token || request.SHA256 != r.file.SHA256 || request.Plate != r.file.Slice.Plate {
+			request.Token != r.file.Token || request.SHA256 != r.file.SHA256 || request.Plate != r.file.Slice.Plate ||
+			request.Options == nil {
 			return errDispatchRefused
 		}
 		a.review = nil
+		options := *request.Options
 		if !time.Now().Before(r.expires) || r.stoppedJob != t.StoppedHostJob || r.invalidated != a.storage.uploadInvalidated() {
 			return errDispatchRefused
 		}
@@ -201,7 +203,7 @@ func (d *X1CMonitor) Start(ctx context.Context, t x1cdispatch.Target, request x1
 			!time.Now().Before(r.expires) || invalidated != a.storage.uploadInvalidated() || ctx.Err() != nil {
 			return x1cdispatch.ErrUncertain
 		}
-		confirmed, err := a.s.dispatch.publish(ctx, a.s, generation, name, request.Plate, mapping)
+		confirmed, err := a.s.dispatch.publish(ctx, a.s, generation, name, request.Plate, mapping, options)
 		if err != nil || confirmed.JobID == "" || !t.ConfirmJob(ctx, confirmed.JobID) ||
 			d.dispatch.journal.Confirm(t.Serial, request.Token, confirmed.JobID) != nil {
 			return x1cdispatch.ErrUncertain

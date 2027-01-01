@@ -11,6 +11,7 @@ const review = {
   slice: { plate: 1, model: 'Bambu Lab X1 Carbon', nozzle: '0.4', filaments: [{ id: 1, material: 'PLA', color: '#112233' }] },
   sources: [{ label: 'A1', material: 'PLA', color: '#112233' }, { label: 'B4', material: 'PETG', color: '#445566' }],
 };
+const options = { timelapse: false, bed_leveling: true, flow_calibration: false };
 const device = {
   ...printer, kind: 'printer', vendor: 'Bambu Lab', model: 'X1 Carbon', driver: 'studio-driver', retired: false,
   actions: ['observe', 'operate'], firmware: '01.12.01.00',
@@ -112,13 +113,42 @@ test('publishes once, then requires the new matching device job', async () => {
     return { current: api.calls.filter(call => call.method === 'getDeviceJobs').length > 2
       ? { device_id: id, device_job_id: 'new-job', state: 'PRINTING' } : null };
   };
-  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before);
+  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before);
   assert.equal(result.job_id, 'new-job');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 2);
   const post = api.calls.filter(call => call.method === 'post').at(-1);
   assert.equal(post.operation.path, '/api/v1/modules/{namespace}/dispatch/{device}/start');
   assert.deepEqual(post.request.body, { token: review.token, sha256: review.sha256, plate: 1,
-    selections: [{ id: 1, source: 'A1' }], confirm: 'start' });
+    selections: [{ id: 1, source: 'A1' }], options, confirm: 'start' });
+});
+
+test('sends exactly the chosen print options, copied before the fresh snapshot read', async () => {
+  const api = setup({ posts: [response({ job_id: 'new-job' })] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  let reads = 0;
+  const chosen = { flow_calibration: true, timelapse: true, bed_leveling: false };
+  api.host.client.getDeviceJobs = async () => {
+    chosen.timelapse = false;
+    return ++reads > 1 ? { current: { device_id: id, device_job_id: 'new-job' } } : { current: null };
+  };
+  await startDispatch(api.host, printer, review, [{ id: 1, source: 'A1' }], chosen, before);
+  const body = api.calls.find(call => call.method === 'post').request.body;
+  assert.deepEqual(body.options, { timelapse: true, bed_leveling: false, flow_calibration: true });
+});
+
+test('missing, extra or non-boolean print options never read or post', async () => {
+  const api = setup();
+  const before = await readDispatchSnapshot(api.host, printer);
+  const calls = api.calls.length;
+  for (const invalid of [
+    undefined, null, {}, { timelapse: false, bed_leveling: true },
+    Object.assign(Object.create(options), { timelapse: false, bed_leveling: true, command: false }),
+    { ...options, vibration: false }, { timelapse: false, bed_leveling: true, command: false },
+    { ...options, timelapse: 0 }, { ...options, bed_leveling: 'true' }, { ...options, flow_calibration: null },
+  ]) {
+    await rejects(startDispatch(api.host, printer, review, [{ id: 1, source: 'A1' }], invalid, before), 'dispatchUnsafe');
+  }
+  assert.equal(api.calls.length, calls);
 });
 
 test('requires an explicit matching external source and rejects duplicate or C/D mappings', async () => {
@@ -131,21 +161,21 @@ test('requires an explicit matching external source and rejects duplicate or C/D
     reads++;
     return reads > 1 ? { current: { device_id: id, device_job_id: 'new-job', state: 'PRINTING' } } : { current: null };
   };
-  const result = await startDispatch(api.host, printer, externalReview, [{ id: 1, source: 'external' }], before);
+  const result = await startDispatch(api.host, printer, externalReview, [{ id: 1, source: 'external' }], options, before);
   assert.equal(result.job_id, 'new-job');
   const missingExternal = { ...review, sources: [{ label: 'A1', material: 'PLA', color: '#112233' }] };
   const second = setup();
   const snapshot = await readDispatchSnapshot(second.host, printer);
-  await rejects(startDispatch(second.host, printer, missingExternal, [{ id: 1, source: 'external' }], snapshot), 'dispatchUnsafe');
-  await rejects(startDispatch(second.host, printer, review, [{ id: 1, source: 'C1' }], snapshot), 'dispatchUnsafe');
+  await rejects(startDispatch(second.host, printer, missingExternal, [{ id: 1, source: 'external' }], options, snapshot), 'dispatchUnsafe');
+  await rejects(startDispatch(second.host, printer, review, [{ id: 1, source: 'C1' }], options, snapshot), 'dispatchUnsafe');
   const mixed = { ...review, slice: { ...review.slice, filaments: [
     ...review.slice.filaments, { id: 2, material: 'PLA', color: '#445566' },
   ] }, sources: [...review.sources, { label: 'external', material: 'PLA', color: '#112233' }] };
-  await rejects(startDispatch(second.host, printer, mixed, [{ id: 1, source: 'external' }, { id: 2, source: 'A1' }], snapshot), 'dispatchUnsafe');
+  await rejects(startDispatch(second.host, printer, mixed, [{ id: 1, source: 'external' }, { id: 2, source: 'A1' }], options, snapshot), 'dispatchUnsafe');
   const duplicate = { ...review, slice: { ...review.slice, filaments: [
     ...review.slice.filaments, { id: 2, material: 'PLA', color: '#445566' },
   ] } };
-  await rejects(startDispatch(second.host, printer, duplicate, [{ id: 1, source: 'A1' }, { id: 2, source: 'A1' }], snapshot), 'dispatchUnsafe');
+  await rejects(startDispatch(second.host, printer, duplicate, [{ id: 1, source: 'A1' }, { id: 2, source: 'A1' }], options, snapshot), 'dispatchUnsafe');
 });
 
 test('current jobs always preclude dispatch, even when terminal-looking', async () => {
@@ -160,7 +190,7 @@ test('never retries an ambiguous start or accepts an external source for multipl
   const checked = { ...review, slice: { ...review.slice, filaments: [
     ...review.slice.filaments, { id: 2, material: 'PETG', color: '#445566' },
   ] } };
-  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'external' }, { id: 2, source: 'B4' }], before), 'dispatchUnsafe');
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'external' }, { id: 2, source: 'B4' }], options, before), 'dispatchUnsafe');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 0);
 });
 
@@ -179,7 +209,7 @@ test('a verified clean stop with a strong task ID allows one explicit review and
     started = true;
     return call(...args);
   };
-  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before);
+  const result = await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before);
   assert.equal(result.job_id, 'task:2287');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 2);
 });
@@ -214,6 +244,19 @@ test('a stop that stops being clean after review is never started', async () => 
   const before = await readDispatchSnapshot(api.host, printer);
   const checked = await reviewDispatch(api.host, printer, file, before);
   deviceValue.state = { ...deviceValue.state, '/temperature/bed_target': 60 };
-  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], before), 'dispatchUnsafe');
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before), 'dispatchUnsafe');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+});
+
+test('a stopped job replaced between review and start blocks the options POST', async () => {
+  const deviceValue = stoppedDevice();
+  const jobs = stoppedJobs();
+  const api = setup({ deviceValue, jobs: () => structuredClone(jobs), posts: [response(review)] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const checked = await reviewDispatch(api.host, printer, file, before);
+  jobs.last = { ...jobs.last, id: 'replacement' };
+  deviceValue.job = { ...deviceValue.job, id: jobs.last.id };
+  assert.notEqual(before.jobs.last.id, jobs.last.id);
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before), 'dispatchUnsafe');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
 });

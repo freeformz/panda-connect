@@ -129,9 +129,14 @@ func dispatchSelection() []x1cdispatch.Selection {
 	return []x1cdispatch.Selection{{ID: 1, Source: "A2"}}
 }
 
+// dispatchOptions are the choices of a fresh review.
+func dispatchOptions() *x1cdispatch.Options {
+	return &x1cdispatch.Options{BedLeveling: true}
+}
+
 func dispatchStart(review x1cdispatch.Review) x1cdispatch.Start {
 	return x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: review.Slice.Plate,
-		Selections: dispatchSelection(), Confirm: "start"}
+		Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "start"}
 }
 
 func TestX1CDispatchReviewStartFlow(t *testing.T) {
@@ -148,10 +153,25 @@ func TestX1CDispatchReviewStartFlow(t *testing.T) {
 		t.Fatalf("unsafe review: %+v", review)
 	}
 	starts := f.startHandler(t, true)
+	sent := make(chan map[string]json.RawMessage, 1)
+	answer := f.printer.control
+	f.printer.control = func(c *fakeConnection, cmd map[string]json.RawMessage) {
+		sent <- cmd
+		answer(c, cmd)
+	}
+	// Every choice differs from a fresh review's, so a dropped option cannot pass.
 	result, err := f.monitor.Start(t.Context(), f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256,
-		Plate: 1, Selections: dispatchSelection(), Confirm: "start"})
+		Plate: 1, Selections: dispatchSelection(),
+		Options: &x1cdispatch.Options{Timelapse: true, FlowCalibration: true}, Confirm: "start"})
 	if err != nil || result.JobID != "task:9009" || starts.Load() != 1 {
 		t.Fatalf("start: %+v %v commands=%d", result, err, starts.Load())
+	}
+	cmd := <-sent
+	for key, want := range map[string]string{"timelapse": "true", "bed_leveling": "false", "auto_bed_leveling": "0",
+		"flow_cali": "true", "extrude_cali_flag": "1", "vibration_cali": "false", "layer_inspect": "false"} {
+		if string(cmd[key]) != want {
+			t.Errorf("%s: got %s; want %s", key, cmd[key], want)
+		}
 	}
 }
 
@@ -179,8 +199,9 @@ func TestX1CDispatchGatesAndValidation(t *testing.T) {
 	}
 	starts := f.startHandler(t, true)
 	for _, request := range []x1cdispatch.Start{
-		{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "START"},
-		{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: []x1cdispatch.Selection{{ID: 1, Source: "A1"}}, Confirm: "start"},
+		{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "start"},
+		{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "START"},
+		{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: []x1cdispatch.Selection{{ID: 1, Source: "A1"}}, Options: dispatchOptions(), Confirm: "start"},
 	} {
 		if _, err := f.monitor.Start(t.Context(), f.target, request); err == nil {
 			t.Fatal("accepted invalid start")
@@ -201,13 +222,13 @@ func TestX1CDispatchReplayChangeAuthAndUncertainBlock(t *testing.T) {
 	starts := f.startHandler(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := f.monitor.Start(ctx, f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "start"}); err == nil {
+	if _, err := f.monitor.Start(ctx, f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "start"}); err == nil {
 		t.Fatal("lost ACK succeeded")
 	}
 	if starts.Load() != 1 {
 		t.Fatalf("lost ACK commands=%d", starts.Load())
 	}
-	if _, err := f.monitor.Start(t.Context(), f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "start"}); err == nil {
+	if _, err := f.monitor.Start(t.Context(), f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "start"}); err == nil {
 		t.Fatal("uncertain reservation was retried")
 	}
 	if starts.Load() != 1 {
@@ -234,7 +255,7 @@ func TestX1CDispatchCrossActorEpochAndChangedFile(t *testing.T) {
 			starts := f.startHandler(t, true)
 			target := f.target
 			tc.mutate(&target)
-			if _, err := f.monitor.Start(t.Context(), target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "start"}); err == nil {
+			if _, err := f.monitor.Start(t.Context(), target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "start"}); err == nil {
 				t.Fatal("cross-session replay accepted")
 			}
 			if starts.Load() != 0 {
@@ -251,7 +272,7 @@ func TestX1CDispatchCrossActorEpochAndChangedFile(t *testing.T) {
 	f.card.files["/sample.gcode.3mf"] = append([]byte(nil), f.body...)
 	f.card.files["/sample.gcode.3mf"][0] ^= 1
 	starts := f.startHandler(t, true)
-	if _, err := f.monitor.Start(t.Context(), f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Confirm: "start"}); err == nil {
+	if _, err := f.monitor.Start(t.Context(), f.target, x1cdispatch.Start{Token: review.Token, SHA256: review.SHA256, Plate: 1, Selections: dispatchSelection(), Options: dispatchOptions(), Confirm: "start"}); err == nil {
 		t.Fatal("changed file accepted")
 	}
 	if starts.Load() != 0 {

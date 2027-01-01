@@ -1,5 +1,12 @@
 package x1cdispatch
 
+import (
+	"encoding/json"
+	"errors"
+)
+
+var errOptions = errors.New("print options must be exactly three booleans")
+
 // Slice describes a verified single-plate archive. Filament IDs are one-based; do not compress sparse IDs.
 type Slice struct {
 	Plate         int        `json:"plate"`
@@ -40,11 +47,44 @@ type Review struct {
 	Slice   Slice    `json:"slice"`
 	Sources []Source `json:"sources"`
 }
+
+// Options are the only per-print choices an operator makes in a reviewed start.
+type Options struct {
+	Timelapse       bool `json:"timelapse"`
+	BedLeveling     bool `json:"bed_leveling"`
+	FlowCalibration bool `json:"flow_calibration"`
+}
+
+// UnmarshalJSON requires exactly the three keys, each a literal true or false. A missing or null value never
+// becomes a default.
+func (o *Options) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 3 {
+		return errOptions
+	}
+	var parsed Options
+	for key, target := range map[string]*bool{
+		"timelapse": &parsed.Timelapse, "bed_leveling": &parsed.BedLeveling, "flow_calibration": &parsed.FlowCalibration,
+	} {
+		switch string(fields[key]) {
+		case "true":
+			*target = true
+		case "false":
+			*target = false
+		default:
+			return errOptions
+		}
+	}
+	*o = parsed
+	return nil
+}
+
 type Start struct {
 	Token      string      `json:"token"`
 	SHA256     string      `json:"sha256"`
 	Plate      int         `json:"plate"`
 	Selections []Selection `json:"selections"`
+	Options    *Options    `json:"options"` // required; nil is refused
 	Confirm    string      `json:"confirm"` // exact "start"
 }
 type Result struct {
