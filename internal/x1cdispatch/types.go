@@ -46,6 +46,8 @@ type Review struct {
 	Size    int64    `json:"size"`
 	Slice   Slice    `json:"slice"`
 	Sources []Source `json:"sources"`
+	// Thumbnail is the reviewed plate's image, regenerated as a small PNG. It is absent if none could be made.
+	Thumbnail []byte `json:"thumbnail_png,omitempty"`
 }
 
 // Options are the only per-print choices an operator makes in a reviewed start.
@@ -89,4 +91,6 @@ type Start struct {
 }
 type Result struct {
 	JobID string `json:"job_id"`
+	// Thumbnail is the confirmed start's Review.Thumbnail, for the module's own use. It is not part of the start answer.
+	Thumbnail []byte `json:"-"`
 }

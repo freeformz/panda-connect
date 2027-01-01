@@ -4,7 +4,8 @@
   import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
   import { controlAlert, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
-  import { alertKey, currentDevices, dispatchAlert, hmsReport, revokesReceipt, watchDevice } from './dispatch.js';
+  import { alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, revokesReceipt, watchDevice }
+    from './dispatch.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -67,6 +68,10 @@
   let seen = $state.raw(null);
   let reads = 0;
   let root;
+  // The picture of the current or last print, and the fleet row's job beside the read that last confirmed it.
+  let jobImage = $state.raw(null);
+  let jobFleet = $state.raw(null);
+  let thumbnails;
   // Whether the alert behind the controls status was the lone lens notice.
   let controlsLens = $state(false);
 
@@ -75,15 +80,34 @@
     return live?.connected && live.id === printer.id && live.state ? live : null;
   }
 
-  // Taken before a read starts, so a fleet change during the read still applies.
-  function mark() {
-    return untrack(() => ({ order: ++reads, fleetKey: alertKey(fleetRow()) }));
+  function fleetJob() {
+    const live = printer && host.fleet?.device?.(printer.id);
+    return live ? JSON.stringify([live.connected, live.retired, live.state?.['/job/id'], live.job?.id, live.job?.running,
+      live.state?.['/bambu/dispatch_enabled']]) : null;
   }
 
-  function observe(device, { order, fleetKey }) {
-    const last = untrack(() => seen);
-    if (device?.connected === true && device.state && !(last?.order > order)) seen = { device, order, fleetKey };
+  // Taken before a read starts, so a fleet change during the read still applies.
+  function mark() {
+    return untrack(() => ({ order: ++reads, fleetKey: alertKey(fleetRow()), jobKey: fleetJob() }));
   }
+
+  function observe(device, { order, fleetKey, jobKey }) {
+    const last = untrack(() => seen);
+    if (device?.connected === true && device.state && !(last?.order > order)) {
+      seen = { device, order, fleetKey };
+      jobFleet = jobKey;
+      thumbnails?.observe(device);
+    }
+  }
+
+  function showJobThumbnail(value) {
+    untrack(() => {
+      if (jobImage) URL.revokeObjectURL(jobImage.url);
+      jobImage = value && { url: URL.createObjectURL(value.blob), current: value.current };
+    });
+  }
+
+  const shownJobImage = $derived(jobImage && fleetJob() === jobFleet ? jobImage : null);
 
   // The host's fleet and fresh reads can revoke a stale view, never authorize a command.
   const current = $derived.by(() => currentDevices(seen?.device.id === printer?.id ? seen : null, fleetRow()));
@@ -95,9 +119,19 @@
   $effect(() => {
     const device = printer;
     if (!device) return;
-    return untrack(() => watchDevice(host, device, {
-      visible: () => !document.hidden && (root?.checkVisibility?.() ?? true), before: mark, onDevice: observe,
-    }));
+    return untrack(() => {
+      const watched = jobThumbnails(host, device, showJobThumbnail);
+      thumbnails = watched;
+      const stop = watchDevice(host, device, {
+        visible: () => !document.hidden && (root?.checkVisibility?.() ?? true), before: mark, onDevice: observe,
+        onStale: watched.clear,
+      });
+      return () => {
+        stop();
+        watched.clear();
+        if (thumbnails === watched) thumbnails = undefined;
+      };
+    });
   });
   // Anything beyond the lone lens notice lists every reported code, the lens included.
   const hmsBlocking = $derived(hmsReports.some((report) => !report.lensOnly
@@ -639,9 +673,23 @@
     </section>
   {/if}
 
+  {#if shownJobImage}
+    {@const title = t(shownJobImage.current ? 'jobThumbnailCurrent' : 'jobThumbnailLast')}
+    <section class="panel job" aria-label={title}>
+      <img data-job-thumbnail src={shownJobImage.url}
+        alt={t(shownJobImage.current ? 'jobThumbnailCurrentAlt' : 'jobThumbnailLastAlt')}
+        onerror={() => showJobThumbnail(null)} />
+      <div>
+        <h2>{title}</h2>
+        <p>{t('jobThumbnailNote')}</p>
+      </div>
+    </section>
+  {/if}
+
   {#if printer && selected && !uploading && !controlBusy && !controlAction && !refreshing}
     <Dispatch {host} {printer} file={selected} blocked={dispatchBlocked} {revokeReceipt}
-      onLock={(locked) => (dispatchBusy = locked)} onStarted={() => loadControls(printer)} />
+      onLock={(locked) => (dispatchBusy = locked)}
+      onStarted={() => { thumbnails?.clear(); loadControls(printer); }} />
   {/if}
 
   {#if camera}
@@ -856,6 +904,11 @@
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
   .list label.current span { color: inherit; }
   .controls-panel { margin-bottom: 1rem; padding: .8rem 1rem; }
+  .job { display: flex; align-items: center; gap: .9rem; margin-bottom: 1rem; padding: .8rem 1rem; }
+  .job img { flex: none; width: 6rem; height: 6rem; object-fit: contain; border: var(--line); border-radius: .55rem;
+    background: var(--surface, #8881); }
+  .job div { min-width: 0; }
+  .job p { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
   .hms { margin-bottom: 1rem; padding: .8rem 1rem; }
   .hms.lens { border-inline-start: .3rem solid var(--warning, #c80); }
   .hms.blocking { border-inline-start: .3rem solid var(--destructive, #c33); }
@@ -915,7 +968,8 @@
     .filters input { flex-basis: 9rem; font-size: 1rem; }
     .filters select { flex: 1 1 auto; }
     .tools, .detail, .list label { padding: .75rem; }
-    .camera, .controls-panel, .hms { padding: .5rem .75rem; }
+    .camera, .controls-panel, .hms, .job { padding: .5rem .75rem; }
+    .job img { width: 4.5rem; height: 4.5rem; }
     .upload { padding: .75rem; }
     .upload-head { align-items: stretch; }
     .dropzone { width: 100%; }

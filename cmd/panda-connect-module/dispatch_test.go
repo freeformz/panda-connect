@@ -93,7 +93,8 @@ func dispatchTestRequest(t *testing.T, method, path, body string) *http.Request 
 func TestDispatchReviewStrictJSONAndAuthorization(t *testing.T) {
 	devices := &dispatchTestDevices{device: dispatchTestDevice(), jobs: []deviceapi.Jobs{{}, {}}}
 	dispatcher := &dispatchTestDispatcher{}
-	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true},
+		func() x1cdispatch.Dispatcher { return dispatcher }, nil)
 	request := dispatchTestRequest(t, http.MethodPost, "/dispatch/123e4567-e89b-42d3-a456-426614174000/review",
 		`{"path":"/sdcard/plate (1).gcode.3mf"}`)
 	recorder := httptest.NewRecorder()
@@ -117,7 +118,7 @@ func TestDispatchRejectsUnsafeInformationalIssue(t *testing.T) {
 	devices := &dispatchTestDevices{device: device, jobs: []deviceapi.Jobs{{}}}
 	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher {
 		return &dispatchTestDispatcher{}
-	})
+	}, nil)
 	request := dispatchTestRequest(t, http.MethodPost, "/dispatch/123e4567-e89b-42d3-a456-426614174000/review",
 		`{"path":"/sdcard/a.gcode.3mf"}`)
 	recorder := httptest.NewRecorder()
@@ -132,7 +133,8 @@ func TestDispatchStartConfirmsNewHostJob(t *testing.T) {
 		ID: "host-job-7", DeviceJobID: "printer-job-7", State: "PRINTING",
 	}}}}
 	dispatcher := &dispatchTestDispatcher{}
-	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true},
+		func() x1cdispatch.Dispatcher { return dispatcher }, nil)
 	request := dispatchTestRequest(t, http.MethodPost, "/dispatch/123e4567-e89b-42d3-a456-426614174000/start",
 		`{"token":"0123456789abcdef0123456789abcdef","sha256":"`+strings.Repeat("0123456789abcdef", 4)+`","plate":1,"selections":[{"id":1,"source":"external"}],"options":{"timelapse":false,"bed_leveling":true,"flow_calibration":false},"confirm":"start"}`)
 	recorder := httptest.NewRecorder()
@@ -236,7 +238,7 @@ func TestDispatchStoppedRequiresMatchingHostJob(t *testing.T) {
 		devices := &dispatchTestDevices{device: stoppedTestDevice(), jobs: jobs}
 		handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher {
 			return dispatcher
-		})
+		}, nil)
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost,
 			"/dispatch/123e4567-e89b-42d3-a456-426614174000/review", `{"path":"/sdcard/a.gcode.3mf"}`))
@@ -301,7 +303,8 @@ func dispatchTestStart(t *testing.T, options string) (*dispatchTestDispatcher, i
 		ID: "host-job-7", DeviceJobID: "printer-job-7", State: "PRINTING",
 	}}}}
 	dispatcher := &dispatchTestDispatcher{}
-	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true},
+		func() x1cdispatch.Dispatcher { return dispatcher }, nil)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost,
 		"/dispatch/123e4567-e89b-42d3-a456-426614174000/start",
@@ -479,7 +482,8 @@ func TestDispatchLensNoticeReviewAndStart(t *testing.T) {
 	confirmed := deviceapi.Jobs{Current: &deviceapi.Job{ID: "host-job-7", DeviceJobID: "printer-job-7", State: "PRINTING"}}
 	devices := &dispatchTestDevices{device: lensNoticeTestDevice("IDLE", "IDLE"), jobs: []deviceapi.Jobs{{}, {}, confirmed}}
 	dispatcher := &dispatchTestDispatcher{}
-	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true},
+		func() x1cdispatch.Dispatcher { return dispatcher }, nil)
 	post := func(action, body string) int {
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost, base+action, body))

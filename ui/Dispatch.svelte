@@ -1,6 +1,6 @@
 <script>
   import { onMount, untrack } from 'svelte';
-  import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
+  import { readDispatchSnapshot, reviewDispatch, startDispatch, thumbnailBlob } from './dispatch.js';
 
   let { host, printer, file, blocked = false, revokeReceipt = true, onLock = () => {}, onStarted = () => {} }
     = $props();
@@ -14,6 +14,7 @@
   let reviewExpired = $state(false);
   let selections = $state({});
   let options = $state.raw(defaultOptions());
+  let thumbnail = $state('');
   let expiryTimer;
   let generation = 0;
   let request;
@@ -198,6 +199,18 @@
     }
   });
 
+  // The reviewed plate's picture lives exactly as long as its unexpired review.
+  $effect(() => {
+    const blob = review && !reviewExpired ? thumbnailBlob(review.thumbnail_png) : null;
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    thumbnail = url;
+    return () => {
+      URL.revokeObjectURL(url);
+      thumbnail = '';
+    };
+  });
+
   let loadedKey = '';
   $effect(() => {
     const key = `${printer?.id ?? ''}|${file?.path ?? ''}|${file?.size ?? ''}`;
@@ -227,14 +240,20 @@
     {/if}
     {#if review}
       <div class="dispatch-review" data-dispatch-review-panel>
-        <dl>
-          <div><dt>{t('dispatchFile')}</dt><dd><bdi>{basename(review.path)}</bdi></dd></div>
-          <div><dt>{t('dispatchDigest')}</dt><dd><code>{review.sha256}</code></dd></div>
-          <div><dt>{t('dispatchSize')}</dt><dd>{size(review.size)}</dd></div>
-          <div><dt>{t('dispatchPrinter')}</dt><dd><bdi>{printer.name || t('unnamed', { number: 1 })}</bdi></dd></div>
-          <div><dt>{t('dispatchPlate')}</dt><dd>{review.slice.plate}</dd></div>
-          <div><dt>{t('dispatchNozzle')}</dt><dd>{review.slice.nozzle}</dd></div>
-        </dl>
+        <div class="dispatch-summary">
+          {#if thumbnail}
+            <img data-review-thumbnail src={thumbnail} onerror={() => (thumbnail = '')}
+              alt={t('thumbnailReviewAlt', { plate: review.slice.plate, name: basename(review.path) })} />
+          {/if}
+          <dl>
+            <div><dt>{t('dispatchFile')}</dt><dd><bdi>{basename(review.path)}</bdi></dd></div>
+            <div><dt>{t('dispatchDigest')}</dt><dd><code>{review.sha256}</code></dd></div>
+            <div><dt>{t('dispatchSize')}</dt><dd>{size(review.size)}</dd></div>
+            <div><dt>{t('dispatchPrinter')}</dt><dd><bdi>{printer.name || t('unnamed', { number: 1 })}</bdi></dd></div>
+            <div><dt>{t('dispatchPlate')}</dt><dd>{review.slice.plate}</dd></div>
+            <div><dt>{t('dispatchNozzle')}</dt><dd>{review.slice.nozzle}</dd></div>
+          </dl>
+        </div>
         <fieldset class="dispatch-settings">
           <legend>{t('dispatchSettings')}</legend>
           <div class="dispatch-options">
@@ -304,6 +323,10 @@
   .dispatch h3, .dispatch legend { font-size: .95rem; font-weight: 700; margin-bottom: .5rem; }
   .dispatch-status { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .65rem !important; }
   .dispatch-review { margin-top: .8rem; border-top: var(--line, 1px solid #8886); padding-top: .8rem; }
+  .dispatch-summary { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 1rem; }
+  .dispatch-summary dl { flex: 1 1 14rem; min-width: 0; }
+  .dispatch-summary img { flex: none; width: 7.5rem; height: 7.5rem; object-fit: contain; border: var(--line, 1px solid #8886);
+    border-radius: .55rem; background: var(--surface, #8881); }
   dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .5rem 1rem; }
   dt { color: var(--muted-foreground, inherit); font-size: .8rem; }
   dd { margin: 0; overflow-wrap: anywhere; }

@@ -33,7 +33,8 @@ type dispatchJobsGetter interface {
 // dispatchRoutes serves the two authenticated, same-origin dispatch calls. The
 // dispatcher owns printer-specific preflight and publication; this handler
 // owns HTTP, authorization and the host device safety gate.
-func dispatchRoutes(devices deviceGetter, access accessChecker, current func() x1cdispatch.Dispatcher) http.Handler {
+func dispatchRoutes(devices deviceGetter, access accessChecker, current func() x1cdispatch.Dispatcher,
+	thumbnails *thumbnailCache) http.Handler {
 	slots := make(chan struct{}, dispatchSlots)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -47,7 +48,7 @@ func dispatchRoutes(devices deviceGetter, access accessChecker, current func() x
 
 		ctx, cancel := context.WithTimeout(r.Context(), dispatchTimeout)
 		defer cancel()
-		body, status := answerDispatch(ctx, r, devices, access, current)
+		body, status := answerDispatch(ctx, r, devices, access, current, thumbnails)
 		if status != http.StatusOK {
 			writeDispatchStatus(w, status)
 			return
@@ -67,7 +68,7 @@ func takeDispatchSlot(slots chan struct{}) bool {
 }
 
 func answerDispatch(ctx context.Context, r *http.Request, devices deviceGetter, access accessChecker,
-	current func() x1cdispatch.Dispatcher) ([]byte, int) {
+	current func() x1cdispatch.Dispatcher, thumbnails *thumbnailCache) ([]byte, int) {
 	deviceID, action, ok := dispatchPath(r.URL.Path)
 	if !ok || r.Method != http.MethodPost || r.URL.RawQuery != "" {
 		return nil, http.StatusBadRequest
@@ -104,7 +105,8 @@ func answerDispatch(ctx context.Context, r *http.Request, devices deviceGetter, 
 		return nil, http.StatusNotFound
 	}
 
-	target, status := dispatchTarget(ctx, devices, access, principal, deviceID)
+	var confirmed confirmedJob
+	target, status := dispatchTarget(ctx, devices, access, principal, deviceID, &confirmed)
 	if status != http.StatusOK {
 		return nil, status
 	}
@@ -132,6 +134,7 @@ func answerDispatch(ctx context.Context, r *http.Request, devices deviceGetter, 
 		if result.JobID == "" {
 			return nil, http.StatusServiceUnavailable
 		}
+		thumbnails.confirm(target, confirmed, result)
 		body, err := json.Marshal(result)
 		if err != nil {
 			return nil, http.StatusServiceUnavailable
@@ -238,7 +241,11 @@ func lowerASCII(key string) bool {
 	return true
 }
 
-func dispatchTarget(ctx context.Context, devices deviceGetter, access accessChecker, principal, id string) (x1cdispatch.Target, int) {
+// confirmedJob is the host's row that Target.ConfirmJob matched: the host's id and the printer's.
+type confirmedJob struct{ host, device string }
+
+func dispatchTarget(ctx context.Context, devices deviceGetter, access accessChecker, principal, id string,
+	confirmed *confirmedJob) (x1cdispatch.Target, int) {
 	decision, err := access.Check(ctx, accessapi.CheckParams{
 		Subject: principal, Action: "operate", ObjectType: "device", ObjectID: id,
 	})
@@ -282,7 +289,11 @@ func dispatchTarget(ctx context.Context, devices deviceGetter, access accessChec
 		if preflight.Last != nil && preflight.Last.DeviceJobID == jobID {
 			return false
 		}
-		return dispatchConfirmJob(confirm, jobs, principal, id, jobID)
+		host, ok := dispatchConfirmJob(confirm, jobs, principal, id, jobID)
+		if ok {
+			*confirmed = confirmedJob{host: host, device: jobID}
+		}
+		return ok
 	}
 	target.Recheck = func(check context.Context) bool {
 		decision, err := access.Check(check, accessapi.CheckParams{
@@ -498,9 +509,10 @@ func dispatchPathName(path string) bool {
 	return ok && x1cupload.ValidName(name)
 }
 
-func dispatchConfirmJob(ctx context.Context, jobs dispatchJobsGetter, principal, id, jobID string) bool {
+// dispatchConfirmJob waits for the host to show jobID printing, and returns the host's id for that row.
+func dispatchConfirmJob(ctx context.Context, jobs dispatchJobsGetter, principal, id, jobID string) (string, bool) {
 	if jobID == "" {
-		return false
+		return "", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -510,18 +522,18 @@ func dispatchConfirmJob(ctx context.Context, jobs dispatchJobsGetter, principal,
 		if err == nil && answer.Current != nil {
 			job := answer.Current
 			if job.ID != "" && job.DeviceJobID == jobID && job.State == "PRINTING" && job.Outcome == "" && job.Ended == nil {
-				return true
+				return job.ID, true
 			}
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return false
+			return "", false
 		}
 		timer := time.NewTimer(min(2*time.Second, remaining))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return false
+			return "", false
 		case <-timer.C:
 		}
 	}

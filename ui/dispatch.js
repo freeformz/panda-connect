@@ -10,6 +10,15 @@ const startOperation = {
   id: 'pandaDispatchStart', method: 'post', path: '/api/v1/modules/{namespace}/dispatch/{device}/start', response: 'raw',
   body: 'application/json', anonymous: false,
 };
+// A lower-case method keeps the host transport from repeating a failed GET.
+const thumbnailOperation = {
+  id: 'pandaJobThumbnail', method: 'get', path: '/api/v1/modules/{namespace}/jobs/{device}/thumbnail', response: 'raw',
+  anonymous: false,
+};
+const thumbnailHeader = { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store' };
+const maxThumbnail = 64 << 10;
+const maxThumbnailSide = 120;
+const hostJobID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const token = /^[a-f0-9]{32}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -160,8 +169,11 @@ export function currentDevices(fresh, fleet) {
   return fleet && alertKey(fleet) !== fresh.fleetKey ? [fresh.device, fleet] : [fresh.device];
 }
 
-/** Re-read one device while visible: a single bounded GET at a time, until the returned stop function is called. */
-export function watchDevice(host, printer, { visible, before, onDevice, interval = 4000 }) {
+/**
+ * Re-read one device while visible: a single bounded GET at a time, until the returned stop function is called. onStale
+ * reports a read that gave no usable evidence.
+ */
+export function watchDevice(host, printer, { visible, before, onDevice, onStale, interval = 4000 }) {
   const stopped = new AbortController();
   let timer;
   async function tick() {
@@ -173,9 +185,12 @@ export function watchDevice(host, printer, { visible, before, onDevice, interval
           { path: { device_id: printer.id }, header: { 'Cache-Control': 'no-cache, no-store' } }, op.stop));
         if (!op.stop.aborted && validIdentity(host, device, printer) && device.connected === true && device.state) {
           onDevice(device, mark);
+        } else if (!stopped.signal.aborted) {
+          onStale?.();
         }
       } catch {
-        // No new evidence: keep the last view. Review, start and controls still do their own fresh reads.
+        // No new evidence: keep the last alert view. Review, start and controls still do their own fresh reads.
+        if (!stopped.signal.aborted) onStale?.();
       } finally {
         op.done();
       }
@@ -259,7 +274,8 @@ function validSource(row) {
 
 function validReview(value, expectedPath, expectedSize) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || !Object.keys(value).every(key => ['token', 'path', 'sha256', 'size', 'slice', 'sources'].includes(key))
+      || !Object.keys(value)
+        .every(key => ['token', 'path', 'sha256', 'size', 'slice', 'sources', 'thumbnail_png'].includes(key))
       || !token.test(value.token)
       || typeof value.path !== 'string' || value.path !== expectedPath || !digest.test(value.sha256)
       || !Number.isSafeInteger(value.size) || value.size < 0 || value.size !== expectedSize) return false;
@@ -425,6 +441,106 @@ export async function startDispatch(host, printer, review, selections, options, 
     if (abort(error, signal)) throw new DOMException('Cancelled', 'AbortError');
     fail('dispatchUncertain');
   }
+}
+
+/**
+ * Decode a thumbnail: standard padded base64 of a PNG no larger than 64 KiB or 120 pixels a side. Anything else is
+ * null; a thumbnail is only decoration and never affects review or start.
+ */
+export function thumbnailBlob(value) {
+  if (typeof value !== 'string' || value.length > Math.ceil(maxThumbnail / 3) * 4 || value.length % 4
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  const binary = atob(value);
+  if (binary.length < 45 || binary.length > maxThumbnail) return null;
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  const data = new DataView(bytes.buffer);
+  const width = data.getUint32(16), height = data.getUint32(20);
+  if (data.getUint32(0) !== 0x89504e47 || data.getUint32(4) !== 0x0d0a1a0a || data.getUint32(8) !== 13
+      || data.getUint32(12) !== 0x49484452 || data.getUint32(bytes.length - 8) !== 0x49454e44
+      || !width || !height || width > maxThumbnailSide || height > maxThumbnailSide) return null;
+  return new Blob([bytes], { type: 'image/png' });
+}
+
+// The job a fresh device read names, if this operator may ask for its thumbnail.
+function thumbnailJob(host, device, printer) {
+  const state = device?.state;
+  const jobId = device?.job?.id;
+  const deviceJobId = state?.['/job/id'];
+  if (!validIdentity(host, device, printer) || device.connected !== true || !Array.isArray(device.actions)
+      || !device.actions.includes('operate') || state?.['/bambu/dispatch_enabled'] !== true
+      || typeof jobId !== 'string' || !hostJobID.test(jobId) || typeof device.job.running !== 'boolean'
+      || typeof deviceJobId !== 'string' || !deviceJobId) return null;
+  return { jobId, deviceJobId, current: device.job.running, epoch: device.capability_epoch };
+}
+
+// The thumbnail of exactly that job, or null for a miss or any other answer.
+async function readThumbnail(host, printer, job, signal) {
+  const op = operation(host, signal);
+  try {
+    const response = await call(op.stop, () => host.client.transport.call(thumbnailOperation, {
+      path: { namespace: host.namespace, device: printer.id }, header: thumbnailHeader,
+    }, op.stop));
+    const value = await jsonResponse(response, false, op.stop);
+    if (!value || typeof value !== 'object' || Object.keys(value).length !== 4 || value.job_id !== job.jobId
+        || value.device_job_id !== job.deviceJobId || value.current !== job.current) return null;
+    const blob = thumbnailBlob(value.thumbnail_png);
+    return blob && { blob, current: job.current };
+  } catch {
+    return null;
+  } finally {
+    op.done();
+  }
+}
+
+/**
+ * Follow the thumbnail of a device's current or last confirmed print. A job can appear before its start receipt has
+ * populated the cache. Allow two more GETs on subsequent fresh device reads after a miss, never retrying a command.
+ */
+export function jobThumbnails(host, printer, onThumbnail) {
+  let seenKey = '';
+  let jobKey = '';
+  let retries = 0;
+  let request;
+  let shown = false;
+  function show(value) {
+    if (!value && !shown) return;
+    shown = !!value;
+    onThumbnail(value);
+  }
+  function clear() {
+    request?.abort();
+    request = undefined;
+    seenKey = '';
+    jobKey = '';
+    show(null);
+  }
+  function observe(device) {
+    const job = thumbnailJob(host, device, printer);
+    if (!job) return clear();
+    const nextJob = JSON.stringify(job);
+    const next = JSON.stringify([nextJob, device.state['/state'], device.state['/job/state'],
+      device.state['/job/outcome']]);
+    if (next !== seenKey) {
+      retries = 2;
+    } else if (request || shown || !retries) {
+      return;
+    } else {
+      retries--;
+    }
+    request?.abort();
+    // A state change of the same job keeps its picture while the answer is checked again.
+    if (nextJob !== jobKey) show(null);
+    seenKey = next;
+    jobKey = nextJob;
+    request = new AbortController();
+    const { signal } = request;
+    readThumbnail(host, printer, job, signal).then(value => {
+      if (signal.aborted) return;
+      request = undefined;
+      show(value);
+    });
+  }
+  return { observe, clear };
 }
 
 export { color as colorPattern, digest as digestPattern, source as sourcePattern, token as tokenPattern };

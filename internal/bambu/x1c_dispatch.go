@@ -13,6 +13,7 @@ import (
 
 	"github.com/skaronator/panda-connect/internal/ftps"
 	"github.com/skaronator/panda-connect/internal/x1cdispatch"
+	"github.com/skaronator/panda-connect/internal/x1cpreview"
 	"github.com/skaronator/panda-connect/internal/x1cupload"
 )
 
@@ -144,6 +145,8 @@ func (d *X1CMonitor) Review(ctx context.Context, t x1cdispatch.Target, path stri
 			return errDispatchRefused
 		}
 		digest := sha256.Sum256(body)
+		// Taken from the bytes just hashed, before the recheck so that decoding cannot widen its window.
+		thumbnail := x1cpreview.Thumbnail(body, slice.Plate)
 		if !t.Recheck(ctx) || d.dispatch.lookup(t.Serial) != a || ctx.Err() != nil {
 			return errDispatchRefused
 		}
@@ -152,10 +155,11 @@ func (d *X1CMonitor) Review(ctx context.Context, t x1cdispatch.Target, path stri
 			return errDispatchRefused
 		}
 		result = x1cdispatch.Review{Token: token, Path: path, SHA256: hex.EncodeToString(digest[:]), Size: int64(len(body)),
-			Slice: slice, Sources: slices.Clone(inv.Sources)}
+			Slice: slice, Sources: slices.Clone(inv.Sources), Thumbnail: thumbnail}
 		stored := result
 		stored.Slice.Filaments = slices.Clone(slice.Filaments)
 		stored.Sources = slices.Clone(result.Sources)
+		stored.Thumbnail = slices.Clone(result.Thumbnail)
 		a.review = &dispatchReview{principal: t.Principal, device: t.DeviceID, epoch: t.Epoch, revision: inv.Revision,
 			stoppedJob: t.StoppedHostJob,
 			generation: generation, invalidated: invalidated, expires: time.Now().Add(dispatchReviewLifetime), file: stored}
@@ -209,6 +213,7 @@ func (d *X1CMonitor) Start(ctx context.Context, t x1cdispatch.Target, request x1
 			return x1cdispatch.ErrUncertain
 		}
 		result = confirmed
+		result.Thumbnail = slices.Clone(r.file.Thumbnail)
 		return nil
 	})
 	return result, err

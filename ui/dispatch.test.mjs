@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { controlAlert } from './controls.js';
 import {
-  alertKey, currentDevices, dispatchAlert, hmsReport, readDispatchSnapshot, reviewDispatch, revokesReceipt,
-  startDispatch, watchDevice } from './dispatch.js';
+  alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, readDispatchSnapshot, reviewDispatch,
+  revokesReceipt, startDispatch, thumbnailBlob, watchDevice } from './dispatch.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
@@ -34,7 +34,7 @@ function setup({ deviceValue = device, jobs = { current: null }, posts = [] } = 
       async getDeviceJobs(request) { calls.push({ method: 'getDeviceJobs', request }); return typeof jobs === 'function' ? jobs() : jobs; },
       transport: {
         async call(operation, request) {
-          assert.equal(operation.body, 'application/json');
+          assert.equal(operation.body, operation.method === 'post' ? 'application/json' : undefined);
           calls.push({ method: 'post', operation, request });
           const next = posts.shift();
           if (next instanceof Error) throw next;
@@ -462,4 +462,169 @@ test('a lagging fleet gcode_state keeps the receipt for a preparing or running l
   assert.equal(revokesReceipt(row('BUSY', 'PREPARE')), false);
   assert.equal(revokesReceipt(row('PRINTING', 'RUNNING')), false);
   for (const state of ['PAUSED', 'ERROR', 'STOPPED']) assert.equal(revokesReceipt(row(state, 'IDLE'), true), true);
+});
+
+// Only the parts the UI checks: signature, IHDR bounds and end marker.
+function png(width = 120, height = 90, length = 64) {
+  const bytes = Buffer.alloc(length);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  bytes.writeUInt32BE(13, 8);
+  bytes.write('IHDR', 12);
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  bytes.write('IEND', length - 8);
+  return bytes.toString('base64');
+}
+const badThumbnails = [
+  undefined, null, 5, '', 'not base64', png().replace(/=+$/, ''), `${png().slice(0, -4)}-_==`, `data:image/png;base64,${png()}`,
+  Buffer.alloc(64).toString('base64'), png(121, 1), png(1, 121), png(0, 1), png(1, 1, 44), png(1, 1, (64 << 10) + 1),
+];
+
+test('accepts only a small standard base64 PNG as a thumbnail', async () => {
+  for (const value of [png(), png(1, 1, 45), png(120, 120, 64 << 10)]) {
+    const blob = thumbnailBlob(value);
+    assert.equal(blob.type, 'image/png');
+    assert.equal(Buffer.from(await blob.arrayBuffer()).toString('base64'), value);
+  }
+  for (const value of badThumbnails) assert.equal(thumbnailBlob(value), null, String(value).slice(0, 40));
+});
+
+test('a review with a valid, invalid or missing thumbnail reviews and starts alike', async () => {
+  for (const thumbnail_png of [png(), 'broken', null]) {
+    const api = setup({ posts: [response({ ...review, thumbnail_png }), response({ job_id: 'new-job' })] });
+    let reads = 0;
+    api.host.client.getDeviceJobs = async () => ({
+      current: ++reads > 2 ? { device_id: id, device_job_id: 'new-job' } : null,
+    });
+    const before = await readDispatchSnapshot(api.host, printer);
+    const checked = await reviewDispatch(api.host, printer, file, before);
+    await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before);
+    const body = api.calls.filter(call => call.method === 'post').at(-1).request.body;
+    assert.deepEqual(Object.keys(body), ['token', 'sha256', 'plate', 'selections', 'options', 'confirm']);
+  }
+});
+
+const hostJob = '01920000-aaaa-7bbb-8ccc-1234567890ab';
+const printing = {
+  ...device, capability_epoch: 3, job: { id: hostJob, running: true },
+  state: { ...device.state, '/state': 'PRINTING', '/job/id': 'task:7' },
+};
+const answer = { job_id: hostJob, device_job_id: 'task:7', current: true, thumbnail_png: png() };
+
+async function thumbnails(answers) {
+  const { setImmediate: settle } = await import('node:timers/promises');
+  const api = setup({ posts: answers });
+  const shown = [];
+  const watcher = jobThumbnails(api.host, printer, value => shown.push(value && { current: value.current }));
+  const observe = async value => { watcher.observe(value); for (let i = 0; i < 5; i++) await settle(); };
+  return { api, shown, watcher, observe, gets: () => api.calls.length };
+}
+
+test('reads a job thumbnail once per job or state change through one bodiless GET', async () => {
+  const last = { ...printing, job: { id: hostJob, running: false }, state: { ...printing.state, '/state': 'FINISHED' } };
+  const view = await thumbnails([response(answer), response(answer), response({ ...answer, current: false })]);
+  await view.observe(printing);
+  await view.observe(structuredClone(printing));
+  await view.observe({ ...printing, state: { ...printing.state, '/temperature/bed': 60 } });
+  assert.equal(view.gets(), 1);
+  const [get] = view.api.calls;
+  assert.equal(get.operation.method, 'get');
+  assert.equal(get.operation.path, '/api/v1/modules/{namespace}/jobs/{device}/thumbnail');
+  assert.deepEqual(get.request, { path: { namespace: view.api.host.namespace, device: id },
+    header: { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store' } });
+  // A pause rechecks without blanking the same job's picture; the end of the job replaces it.
+  await view.observe({ ...printing, state: { ...printing.state, '/state': 'PAUSED' } });
+  assert.deepEqual(view.shown, [{ current: true }, { current: true }]);
+  await view.observe(last);
+  assert.equal(view.gets(), 3);
+  assert.deepEqual(view.shown.slice(2), [null, { current: false }]);
+});
+
+test('stops after three unsuccessful thumbnail reads for an unchanged job', async () => {
+  for (const reply of [
+    response({}), response({ ...answer, job_id: '01920000-aaaa-7bbb-8ccc-1234567890ac' }),
+    response({ ...answer, device_job_id: 'task:8' }), response({ ...answer, current: false }),
+    response({ ...answer, current: 'true' }), response({ ...answer, extra: 1 }), response({ ...answer, thumbnail_png: 'x' }),
+    response(answer, 503), response(null), new Response('<html>', { headers: { 'Content-Type': 'text/html' } }),
+    new Error('private network text'),
+  ]) {
+    const view = await thumbnails([reply, response({}), response({}), response(answer)]);
+    for (let i = 0; i < 8; i++) await view.observe(printing);
+    assert.deepEqual([view.gets(), view.shown], [3, []]);
+  }
+});
+
+test('never asks without a connected operator, dispatch and a job, and drops the picture when that ends', async () => {
+  for (const change of [
+    { actions: ['observe'] }, { connected: false }, { retired: true }, { driver: 'other' }, { model: 'P1S' },
+    { job: null }, { job: { id: 'job', running: true } }, { job: { id: hostJob } },
+    { state: { ...printing.state, '/bambu/dispatch_enabled': false } },
+    { state: { ...printing.state, '/job/id': '' } }, { state: null },
+  ]) {
+    const view = await thumbnails([response(answer), response(answer)]);
+    await view.observe({ ...printing, ...change });
+    assert.equal(view.gets(), 0, JSON.stringify(change));
+    await view.observe(printing);
+    await view.observe({ ...printing, ...change });
+    assert.deepEqual(view.shown, [{ current: true }, null], JSON.stringify(change));
+    // Only the regained state is a new reason to ask.
+    await view.observe(printing);
+    assert.equal(view.gets(), 2);
+  }
+});
+
+test('a late thumbnail answer never replaces the next job or returns after clearing', async () => {
+  const held = [];
+  const view = await thumbnails([]);
+  view.api.host.client.transport.call = (operation, request, signal) =>
+    new Promise(resolve => held.push({ resolve, signal }));
+  await view.observe(printing);
+  await view.observe({ ...printing, job: { id: hostJob, running: false } });
+  assert.equal(held[0].signal.aborted, true);
+  held[0].resolve(response(answer));
+  view.watcher.clear();
+  assert.equal(held[1].signal.aborted, true);
+  held[1].resolve(response({ ...answer, current: false }));
+  await view.observe({ ...printing, job: null });
+  assert.deepEqual(view.shown, []);
+});
+
+test('reports a failed or unusable watched read as stale', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { setImmediate: settle } = await import('node:timers/promises');
+  const api = setup();
+  const replies = [new Error('denied'), { ...device, connected: false }, device];
+  api.host.client.getDevice = async () => {
+    const next = replies.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  };
+  const events = [];
+  const stop = watchDevice(api.host, printer, { visible: () => true, before: () => null,
+    onDevice: () => events.push('fresh'), onStale: () => events.push('stale') });
+  for (let i = 0; i < 3; i++) {
+    await settle();
+    t.mock.timers.tick(4000);
+  }
+  stop();
+  assert.deepEqual(events, ['stale', 'stale', 'fresh']);
+});
+
+test('names the Micro Lidar lens and the thumbnail strings in both languages', async () => {
+  for (const language of ['en', 'de']) {
+    const strings = JSON.parse(await readFile(new URL(`locales/${language}.json`, import.meta.url), 'utf8'));
+    assert.match(strings.hmsLensTitle, /Micro.Lidar/);
+    assert.match(strings.hmsLens, language === 'en' ? /Micro Lidar lens.*idle and cool.*Power off.*isopropyl.*refresh/
+      : /Micro-Lidar-Objektiv.*stillsteht.*abgekühlt.*aus.*Isopropanol.*aktualisieren/);
+    for (const key of ['thumbnailReviewAlt', 'jobThumbnailCurrent', 'jobThumbnailLast', 'jobThumbnailCurrentAlt',
+      'jobThumbnailLastAlt', 'jobThumbnailNote']) assert.ok(strings[key], key);
+  }
+});
+
+test('a fresh device read recovers an early thumbnail miss and a busy cache without repeating a command', async () => {
+  const view = await thumbnails([response({}), response({}, 409), response(answer)]);
+  for (let i = 0; i < 6; i++) await view.observe(printing);
+  assert.equal(view.gets(), 3);
+  assert.ok(view.api.calls.every(call => call.operation.method === 'get'));
+  assert.deepEqual(view.shown, [{ current: true }]);
 });

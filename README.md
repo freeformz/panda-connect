@@ -281,9 +281,9 @@ listing can still yield an empty mount; neither an empty listing nor an FTPS err
 A single-file request may retrieve up to 16 MiB of archive data in memory, checking the listed and actual
 sizes. Only an unambiguous `Metadata/plate_N.png` is returned as a preview (512 KiB, one megapixel, 2,048
 pixels per side). Invalid, missing, oversized or ambiguous pictures leave the file metadata without a preview.
-Nothing is extracted to disk. **File previews are not job thumbnails.** No MQTT job-to-archive mapping is
-verified, so storage sessions publish no job path. The beta.4 printer file list shows `.gcode.3mf` files as
-**Model only**. Panda Connect adds a separate browser; it does not change which files Connect considers
+Nothing is extracted to disk. **File previews are separate from reviewed job thumbnails.** Panda does not
+infer archive paths from MQTT, so storage sessions publish no job path. The beta.4 printer file list shows
+`.gcode.3mf` files as **Model only**. Panda Connect adds a separate browser; it does not change which files Connect considers
 printable. The stock Modified column comes from the card's FTPS `LIST` timestamp, interpreted as UTC and
 formatted in the browser's time zone. It is not a trustworthy upload or job timestamp.
 
@@ -300,7 +300,7 @@ Selecting a row does not read the archive. **Preview** rechecks the selection ag
 requests just that picture. The browser checks the response ETag against the size and modification time.
 Connect may cache thumbnails on disk and cannot distinguish a replacement with the same path, size and
 modification time (including an unknown time). A listing and a retrieval are separate operations.
-[Uploads](#x1-carbon-uploads) require a separate opt-in. There is no delete, queue or print action.
+[Uploads](#x1-carbon-uploads) and reviewed print dispatch require separate opt-ins. Browsing never starts a print.
 
 **Verification.** The packaged `0.1.2` module passed isolated stock beta.4 API checks with fake MQTT and
 FTPS peers, including a file preview, hidden-path refusals and zero writes. Disabled and unsupported
@@ -465,9 +465,11 @@ Control behavior on physical hardware has not been verified.
 
 ### X1 Carbon health notices
 
-On the **Panda Connect** page, `HMS 0C00-0100-0001-0004` means the toolhead
-camera lens may be dirty. Check the touchscreen and clean the lens when the
-printer is idle and cool. This is not a chamber camera connection error.
+On an X1 Carbon, `HMS 0C00-0100-0001-0004` means the **Micro Lidar lens** on
+the toolhead may be dirty, not the chamber camera. Check the calibration plate
+on the right of the bed. Let the printer cool and power it off before gently
+wiping the lens to the left of the lidar fill light with a swab dampened with
+isopropyl alcohol. See [Bambu's illustrated X1 guide](https://wiki.bambulab.com/en/x1/troubleshooting/hmscode/0C00_0100_0001_0004#operation-guide).
 
 Starting with `0.7.8`, that notice alone does not prevent **Review print** or
 **Start print** on an otherwise ready X1 Carbon (`01.12.01.00`) in `IDLE` or
@@ -519,6 +521,20 @@ private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independen
    and the physical sources match. Confirm that the build plate is clear and
    ready, then choose **Start print** once. Changing a print option clears
    the confirmation. No checkbox, source selection or upload starts a print.
+
+**Plate thumbnails (`0.7.9`).** The Panda page shows the slicer's image of the
+reviewed plate when available. It comes from the same bytes as the SHA-256 in
+**Review print**, not from the file browser's preview cache. The image is a
+visual aid, not proof of the toolpath or a photo of the build plate.
+
+After a confirmed start, the same operator can see the image for the current
+print or, when idle, the most recent print. Panda checks both Connect's unique
+job ID and the printer's job ID. It never looks up the picture by filename,
+reads another archive for it or saves it to disk. Panda serves at most one
+image per printer (eight printers total) for up to 72 hours. A new confirmed
+start replaces it. A printer reconnect or module restart makes it unavailable.
+Older jobs and prints started elsewhere have no Panda thumbnail. Stock Connect's Jobs screen still
+uses file paths, not these job IDs, and is unchanged.
 
 Since `0.7.7` the final start request must include all three boolean options.
 Reload an older page before reviewing. The driver sends explicit on/off values
@@ -637,7 +653,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.8`, license
+- **Module identity:** short name `panda-connect`, version `0.7.9`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -711,7 +727,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.8.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.9.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

@@ -42,6 +42,8 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	var current *bambu.X1CMonitor
 	devices, access := deviceapi.NewClient(conn), accessapi.NewClient(conn)
 	camera := cameraRoutesConfigured(devices, cameras, access, binding)
+	thumbnails := newThumbnailCache() // RAM only, for as long as the module runs
+	jobThumbnails := thumbnailRoutes(devices, access, thumbnails)
 	dispatch := dispatchRoutes(devices, access, func() x1cdispatch.Dispatcher {
 		mu.Lock()
 		defer mu.Unlock()
@@ -49,11 +51,15 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 			return nil
 		}
 		return current
-	})
+	}, thumbnails)
 	// Do not clean or redirect a path. Each handler validates its own exact request and caller.
 	methods[routesapi.MethodServe] = cancelOnStreamEnd(routesapi.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/dispatch/") {
 			dispatch.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/jobs/") {
+			jobThumbnails.ServeHTTP(w, r)
 			return
 		}
 		camera.ServeHTTP(w, r)
