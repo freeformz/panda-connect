@@ -134,6 +134,23 @@ function jobMatches(current, device, jobId, state) {
     && typeof summary.id === 'string' && summary.id === current.id && summary.state === state['/state'];
 }
 
+/**
+ * True when a newer report of the device no longer matches what these controls were read from: another device, job,
+ * state or control token. A field the report doesn't carry at all is no evidence of a change, except state and job.
+ */
+export function controlsOutdated(snapshot, device) {
+  if (!snapshot || !device) return false;
+  const before = snapshot.state;
+  const state = device.state ?? {};
+  const changed = (was, is) => is !== undefined && (was ?? null) !== is;
+  return device.id !== snapshot.device.id || device.connected === false || device.retired === true
+    || before['/state'] !== state['/state'] || (before['/job/id'] ?? null) !== (state['/job/id'] ?? null)
+    || changed(before['/bambu/gcode_state'], state['/bambu/gcode_state'])
+    || changed(before['/bambu/control_token'], state['/bambu/control_token'])
+    || changed(snapshot.device.capability_epoch, device.capability_epoch)
+    || changed(snapshot.device.job?.id, device.job?.id);
+}
+
 export async function readControls(host, printer, signal) {
   const op = operation(host, signal);
   try {

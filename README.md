@@ -287,7 +287,7 @@ infer archive paths from MQTT, so storage sessions publish no job path. The beta
 printable. The stock Modified column comes from the card's FTPS `LIST` timestamp, interpreted as UTC and
 formatted in the browser's time zone. It is not a trustworthy upload or job timestamp.
 
-#### Panda Connect browser (`0.2.0`)
+#### Panda Connect browser
 
 Install the single driver archive, then open **Panda Connect** in Connect Local's navigation. The page
 is served by the stock host at `/m/com.github.aux.skaronator.panda-connect/files`. There is no second
@@ -295,9 +295,19 @@ extension, separate web server, pairing, or browser connection to the printer. T
 user's Connect session. The host requires `operate` on the selected printer to browse files or request a
 preview, even for a storage session that exposes no write surface. The module does not request that permission for itself.
 
-Select a connected X1 Carbon, then search or sort the root slices. **Refresh** requests a new listing.
-Selecting a row does not read the archive. **Preview** rechecks the selection against a fresh listing and
-requests just that picture. The browser checks the response ETag against the size and modification time.
+**Layout (`0.8.0`).** Printer alerts appear directly below the printer name. During a print, look above the
+file list for progress and available job controls. On a wide screen, search, sort and upload on the left;
+the selected file and its print settings stay together on the right. On a phone, choose a file to open its
+details and go back to the list to change files. Changing files or refreshing discards the review.
+
+Selecting a file does not read the archive. Choose one of two actions:
+
+- **Preview only** requests a picture after rechecking the selection against a fresh listing. The browser
+  checks the response ETag against the size and modification time. This does not prepare a print.
+- **Review print** reads and checks the slice, then shows its plate image and print settings in place.
+  You don't need a preview first. A cached file preview never stands in for a missing review image.
+  Only the separate **Start print** confirmation can send a start.
+
 Connect may cache thumbnails on disk and cannot distinguish a replacement with the same path, size and
 modification time (including an unknown time). A listing and a retrieval are separate operations.
 [Uploads](#x1-carbon-uploads) and reviewed print dispatch require separate opt-ins. Browsing never starts a print.
@@ -519,7 +529,7 @@ private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independen
    inspection stay off.
 4. Verify the slice is trusted, the bed is clear, the correct plate is installed
    and the physical sources match. Confirm that the build plate is clear and
-   ready, then choose **Start print** once. Changing a print option clears
+   ready, then choose **Start print** once. Changing a source or print option clears
    the confirmation. No checkbox, source selection or upload starts a print.
 
 **Plate thumbnails (`0.7.9`).** The Panda page shows the slicer's image of the
@@ -589,7 +599,7 @@ layer still need supervised verification on this firmware.
 ### X1 Carbon live camera
 
 **Off by default, independent of storage.** Starting with `0.3.0`, open **Panda Connect** over HTTPS, select
-an eligible printer and choose **Play camera**. From `0.4.0` you can also use the printer’s **Cameras**
+an eligible printer, open **Camera** and choose **Play camera**. From `0.4.0` you can also use the printer’s **Cameras**
 and **Now** tabs after registering a camera. Use a browser with WebCodecs H.264 support. No SD card, extra
 browser pairing, FFmpeg, published port or custom Connect server is needed.
 
@@ -653,7 +663,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.9`, license
+- **Module identity:** short name `panda-connect`, version `0.8.0`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -718,6 +728,9 @@ npm --prefix ui test
 ./scripts/package-module.sh
 ```
 
+To check the layout with a simulated printer, run `node scripts/test-layout.mjs` after building the UI.
+Set `CHROME` to the Chrome or Chromium executable if needed. No Connect server or printer is required.
+
 Set `OUT_DIR` to write elsewhere (default: Git-ignored
 `bin/panda-connect-module/`). The script stages in a fresh temporary directory,
 never removes user directories, refuses to overwrite unrelated files inside an
@@ -727,7 +740,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.9.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.8.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

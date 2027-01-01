@@ -134,7 +134,7 @@ func TestCameraOverWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := info.Validate(); err != nil || !info.Answers(routesapi.MethodServe) ||
-		info.Version != "0.7.9" || info.Name != "panda-connect" {
+		info.Version != "0.8.0" || info.Name != "panda-connect" {
 		t.Fatalf("info = %+v %v", info, err)
 	}
 	if _, err := routesapi.ParseFragment(info.OpenAPI); err != nil {

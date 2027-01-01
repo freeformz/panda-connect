@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import test from 'node:test';
-import { cleanStopped, readControls, sendControl, VERBS } from './controls.js';
+import { cleanStopped, controlsOutdated, readControls, sendControl, VERBS } from './controls.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
@@ -280,4 +280,25 @@ test('the lens notice still blocks every control of an active job', async () => 
     }
     assert.equal(api.calls.some(([method]) => method === 'sendDeviceCommand'), false);
   }
+});
+
+test('controls are outdated once the device, job, state or token they were read from changes', async () => {
+  const { host, device } = setup();
+  const snapshot = await readControls(host, printer);
+  assert.equal(snapshot.phase, 'ready');
+  const report = (state, more = {}) => ({ ...device, ...more, state: { ...device.state, ...state } });
+  assert.equal(controlsOutdated(snapshot, device), false);
+  assert.equal(controlsOutdated(snapshot, report({ '/job/progress': 50 })), false);
+  // A fleet row that doesn't carry a field says nothing about it.
+  assert.equal(controlsOutdated(snapshot, report({ '/bambu/control_token': undefined,
+    '/bambu/gcode_state': undefined }, { capability_epoch: undefined, job: undefined })), false);
+  for (const changed of [report({ '/job/id': 'task:43' }), report({ '/job/id': undefined }),
+    report({ '/state': 'PAUSED' }), report({ '/bambu/gcode_state': 'PAUSE' }),
+    report({ '/bambu/control_token': 'f'.repeat(32) }), report({ '/bambu/control_token': null }),
+    report({}, { capability_epoch: 2 }), report({}, { connected: false }), report({}, { retired: true }),
+    report({}, { id: 'another' }), report({}, { job: { ...device.job, id: 'another' } })]) {
+    assert.equal(controlsOutdated(snapshot, changed), true);
+  }
+  assert.equal(controlsOutdated(null, device), false);
+  assert.equal(controlsOutdated(snapshot, null), false);
 });

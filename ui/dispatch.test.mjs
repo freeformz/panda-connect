@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { controlAlert } from './controls.js';
 import {
-  alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, readDispatchSnapshot, reviewDispatch,
-  revokesReceipt, startDispatch, thumbnailBlob, watchDevice } from './dispatch.js';
+  activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, occupied, printerStatus,
+  readDispatchSnapshot, reviewDispatch, revokesReceipt, startDispatch, thumbnailBlob, watchDevice } from './dispatch.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
@@ -627,4 +627,37 @@ test('a fresh device read recovers an early thumbnail miss and a busy cache with
   assert.equal(view.gets(), 3);
   assert.ok(view.api.calls.every(call => call.operation.method === 'get'));
   assert.deepEqual(view.shown, [{ current: true }]);
+});
+
+test('header status reports only known states, with offline and alerts first', () => {
+  const printing = { state: { '/state': 'PRINTING' } };
+  assert.equal(printerStatus(printing), 'statusPrinting');
+  assert.equal(printerStatus(printing, { attention: true }), 'statusAttention');
+  assert.equal(printerStatus(printing, { offline: true, attention: true }), 'statusOffline');
+  for (const value of [undefined, null, { state: {} }, { state: { '/state': 'toString' } }]) {
+    assert.equal(printerStatus(value), '');
+  }
+});
+
+test('the active job appears only while one runs and never shows guessed readings', () => {
+  const state = { '/state': 'PAUSED', '/job/display': 'bench', '/job/progress': 41.6, '/job/time_remaining': 90 };
+  assert.deepEqual(activeJob({ state }), { name: 'bench', progress: 42, remaining: 90 });
+  assert.deepEqual(activeJob({ state: { '/state': 'PRINTING', '/job/progress': 101, '/job/time_remaining': '90' } }),
+    { name: '', progress: null, remaining: null });
+  assert.equal(activeJob({ state: { '/state': 'PRINTING' } }, 'fallback').name, 'fallback');
+  assert.equal(activeJob({ state: { '/state': 'BUSY' }, job: { running: true, progress: 3 } }).progress, 3);
+  for (const device of [null, {}, { state: { '/state': 'IDLE', '/job/progress': 100 } },
+    { state: { '/state': 'FINISHED' }, job: { running: false } }]) {
+    assert.equal(activeJob(device), null);
+  }
+});
+
+test('a running or unknown state and a running job all end review eligibility', () => {
+  for (const state of ['IDLE', 'FINISHED', 'STOPPED', undefined]) {
+    assert.equal(occupied({ state: { '/state': state } }), false);
+  }
+  for (const state of ['PRINTING', 'PAUSED', 'BUSY', 'ERROR', 'UNKNOWN', null]) {
+    assert.equal(occupied({ state: { '/state': state } }), true);
+  }
+  assert.equal(occupied({ state: { '/state': 'IDLE' }, job: { running: true } }), true);
 });

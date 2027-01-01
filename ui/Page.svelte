@@ -1,11 +1,11 @@
 <script>
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
   import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
-  import { controlAlert, readControls, sendControl } from './controls.js';
+  import { controlAlert, controlsOutdated, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
-  import { alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, revokesReceipt, watchDevice }
-    from './dispatch.js';
+  import { activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, occupied, printerStatus,
+    revokesReceipt, watchDevice } from './dispatch.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -60,8 +60,21 @@
   let controlAction = $state('');
   let controlStopConfirmation = $state('');
   let controlGeneration = 0;
+  // When the controls were read, and what the fleet showed then.
+  let controlsMark = $state.raw(null);
   let controlBusy = $state(false);
   let dispatchBusy = $state(false);
+  // Layout only: narrow screens show the list or the selected file. It never starts or revives a request.
+  let picked = $state(false);
+  let arrowing = false;
+  let cameraOpen = $state(false);
+  let dispatchView = $state();
+  let dispatchStatus = $state('');
+  let reviewing = $state(false);
+  // An uncertain start outlives file, view and automatic reloads; a requested refresh or a confirmed start ends it.
+  let startUncertain = $state(false);
+  let changeButton = $state();
+  let library = $state();
   const canChooseUpload = $derived(uploadInspection?.writable && printer && !uploading && !controlBusy && !dispatchBusy
     && !refreshing && !controlAction && uploadStatus !== 'uploadConfirm');
   // The latest fresh read of a device, and the fleet row it was read against.
@@ -151,7 +164,26 @@
     // Never claim there is no active alert while the fleet reports one.
     return fleetAlert && controlsStatus === 'controlsStopped' ? '' : controlsStatus;
   });
-  const controlsReady = $derived(!fleetAlert && controlsSnapshot?.phase === 'ready');
+  const printerOccupied = $derived(current.some(occupied));
+  // Any report newer than the controls can retire them. A fleet row counts only once it changes after their read.
+  const controlsStale = $derived.by(() => {
+    if (!controlsSnapshot || !controlsMark) return false;
+    const fresh = seen?.device.id === printer?.id && seen.order >= controlsMark.order ? seen.device : null;
+    const row = printer && host.fleet?.device?.(printer.id);
+    const moved = row && (fleetJob() !== controlsMark.jobKey
+      || alertKey(row.state ? row : null) !== controlsMark.fleetKey);
+    return controlsOutdated(controlsSnapshot, fresh)
+      || !!moved && (row.connected === false || !!row.state && controlsOutdated(controlsSnapshot, row));
+  });
+  const controlsReady = $derived(!fleetAlert && !controlsStale && controlsSnapshot?.phase === 'ready');
+  $effect(() => {
+    // A command in flight makes its own fresh read and comparison; leave it alone.
+    if (controlsStale && !controlBusy) {
+      controlsSnapshot = null;
+      controlsStatus = '';
+      cancelControl();
+    }
+  });
   $effect(() => {
     if (fleetAlert && !controlBusy && controlsSnapshot?.phase === 'ready') {
       controlsSnapshot = null;
@@ -162,6 +194,30 @@
   });
   const controlsActionReady = $derived(controlsReady && !controlBusy && !dispatchBusy && !uploading && !refreshing);
   const knownControlErrors = ['controlsTimeout', 'controlsUnavailable', 'controlsDisabled'];
+  // The newest evidence: a changed fleet row follows the fresh read it differs from.
+  const latest = $derived(current.at(-1) ?? null);
+  const offline = $derived.by(() => {
+    if (!printer) return false;
+    const row = host.fleet?.device?.(printer.id);
+    return row ? row.connected === false : printer.connected === false && !latest;
+  });
+  const headerStatus = $derived(!printer ? ''
+    : printerStatus(latest, { offline, attention: hmsBlocking || !!shownFleetAlert }));
+  const job = $derived(offline ? null : activeJob(latest, controlsSnapshot?.current?.display_name));
+  const currentImage = $derived(shownJobImage?.current ? shownJobImage : null);
+  const lastImage = $derived(shownJobImage && !shownJobImage.current ? shownJobImage : null);
+  const activeCard = $derived(!!(job || controlsReady || currentImage));
+  // These explain why a running job has no controls. Anything else then only asks for a new read.
+  const explained = ['controlSent', 'controlsNotReady', 'controlsDisabled', 'controlsUnavailable', 'controlsTimeout',
+    'controlsChanged', 'controlsRefused', 'controlsUncertain'];
+  const alerts = ['controlsAlert', 'controlsAmsMappingFailed', 'controlsJobCanceled'];
+  const controlsMissing = $derived(!!job && !controlsReady && !controlBusy && !refreshing && !fleetAlert
+    && controlsStatus !== 'loadingControls' && !explained.includes(shownControlsStatus));
+  // An idle printer needs no message about the controls it doesn't have, nor a cleared alert a lasting one.
+  const controlsMessage = $derived(controlsMissing ? 'controlsStale' : shownControlsStatus === 'controlsIdle'
+    || !fleetAlert && alerts.includes(shownControlsStatus) ? '' : shownControlsStatus);
+  const dispatchMounted = $derived(!!(printer && selected && !uploading && !controlBusy && !controlAction
+    && !refreshing));
 
   const visible = $derived.by(() => {
     const text = query.trim().normalize().toLowerCase();
@@ -185,12 +241,65 @@
     return numbers.size === 1 ? 'X1 Carbon' : t('unnamed', { number: numbers.get(device.id) });
   }
 
+  function timeLeft(seconds) {
+    const minutes = Math.max(1, Math.round(seconds / 60));
+    return minutes < 60 ? t('timeLeftMinutes', { minutes })
+      : t('timeLeftHours', { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+  }
+
+  // Radios fire a click while the arrow keys move through them. Only a deliberate choice leaves the list.
+  function listKey(event) {
+    arrowing = event.key.startsWith('Arrow');
+    if ((event.key === 'Enter' || event.key === ' ') && event.target.checked) {
+      event.preventDefault();
+      openFile();
+    }
+  }
+
+  async function openFile() {
+    if (arrowing) return;
+    picked = true;
+    await tick();
+    // Only rendered on a narrow screen; elsewhere this does nothing and focus stays in the list.
+    changeButton?.focus();
+  }
+
+  async function changeFile() {
+    if (dispatchBusy) return;
+    dispatchView?.revoke();
+    picked = false;
+    await tick();
+    (library?.querySelector('input[type=radio]:checked') ?? library?.querySelector('input[type=search]'))?.focus();
+  }
+
+  function viewDispatch(view) {
+    dispatchStatus = view.status;
+    reviewing = view.reviewing;
+    // A review or start stays on screen when the window narrows.
+    if (view.reviewing || view.status === 'dispatchStarting') picked = true;
+    if (view.status === 'dispatchStarted') startUncertain = false;
+    if (view.status === 'dispatchUncertain') startUncertain = true;
+  }
+
+  // Only the person's own refresh or retry dismisses an uncertain start.
+  function requestRefresh() {
+    startUncertain = false;
+    refresh();
+  }
+
+  function toggleCamera() {
+    if (cameraOpen) stopCamera();
+    cameraOpen = !cameraOpen;
+    if (cameraOpen && camera) cameraStatus = cameraSupport();
+  }
+
   // A preview depends on its selection, and the selection on a fresh listing. Only one read can be current.
   function select(file) {
     request?.abort();
     if (image) URL.revokeObjectURL(image);
     image = '';
     selected = file;
+    if (!file) picked = false;
     previewStatus = file?.size > limit ? 'tooLarge' : '';
   }
 
@@ -250,8 +359,12 @@
   }
 
   function dragUpload(event) {
+    // Anything but files is left alone, so text can still be dragged into the search field.
+    if (!event.dataTransfer?.types.includes('Files') && !uploadDragging) return;
+    if (!uploadInspection?.writable && !uploadStatus) return;
     event.preventDefault();
     event.stopPropagation();
+    if (event.type === 'dragleave' && event.currentTarget.contains(event.relatedTarget)) return;
     if (event.type === 'dragleave' || event.type === 'drop') {
       uploadDragging = false;
       if (event.type === 'drop' && event.dataTransfer?.types.includes('Files')) chooseUploadFile(event.dataTransfer.files);
@@ -333,6 +446,7 @@
     stopCamera();
     metadata?.abort();
     camera = false;
+    cameraOpen = false;
   }
 
   async function findCamera({ id }) {
@@ -381,6 +495,7 @@
     controlStopConfirmation = '';
     controlBusy = false;
     controlsLens = false;
+    controlsMark = null;
   }
 
   async function loadControls(device) {
@@ -395,6 +510,7 @@
       const snapshot = await readControls(host, device, signal);
       if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
       controlRequest = undefined;
+      controlsMark = before;
       controlsSnapshot = snapshot;
       observe(snapshot.device, before);
       controlsLens = hmsReport(snapshot.device).lensOnly;
@@ -529,7 +645,7 @@
   }
 
   async function preview() {
-    if (!selected || previewStatus || image || uploading || host.signal.aborted) return;
+    if (!selected || previewStatus || image || uploading || dispatchBusy || host.signal.aborted) return;
     request = new AbortController();
     const { signal } = request;
     previewStatus = 'loadingPreview';
@@ -542,14 +658,17 @@
     } catch (error) {
       if (signal.aborted || request?.signal !== signal) return;
       request = undefined;
-      if (error?.code === 'noPreview' || error?.code === 'tooLarge') previewStatus = error.code;
+      // A preview never resets the page under a review or a start.
+      if (dispatchBusy) previewStatus = '';
+      else if (error?.code === 'noPreview' || error?.code === 'tooLarge') previewStatus = error.code;
       else reset(errors.includes(error?.code) ? error.code : 'unavailable');
     }
   }
 
   function search(event) {
     query = event.currentTarget.value;
-    if (!visible.includes(selected)) select(visible[0]);
+    // Changing the selection would abandon a review or a start in flight, and with it the start's outcome.
+    if (!dispatchBusy && !visible.includes(selected)) select(visible[0]);
   }
 
   onMount(() => {
@@ -574,16 +693,11 @@
 
 <div class="browser" bind:this={root}>
   <header>
-    <div class="title">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M5 21V9l6-7h7a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1Z M10 7v2m3-4v4m3-4v4" />
-      </svg>
-      <h1>{t('title')}</h1>
-      <span class="badge">{t(uploadInspection?.writable ? 'browser' : 'readOnly')}</span>
-    </div>
-    <div class="controls">
+    <div class="identity">
       {#if printers.length > 1 || (printers.length && !printer)}
-        <select aria-label={t('printer')} disabled={uploading || controlBusy || dispatchBusy} onchange={(event) => refresh(printers[event.currentTarget.value])}>
+        <h1 class="hidden-title">{t('title')}</h1>
+        <select aria-label={t('printer')} disabled={uploading || controlBusy || dispatchBusy}
+          onchange={(event) => refresh(printers[event.currentTarget.value])}>
           {#if !printer}
             <option value="" disabled selected>{t('choosePrinter')}</option>
           {/if}
@@ -592,9 +706,25 @@
           {/each}
         </select>
       {:else if printer}
-        <bdi>{label(printer)}</bdi>
+        <h1><bdi>{label(printer)}</bdi></h1>
+      {:else}
+        <h1>{t('title')}</h1>
       {/if}
-      <button type="button" disabled={refreshing || uploading || controlBusy || dispatchBusy} onclick={() => refresh()}>
+      {#if headerStatus}
+        <span class="status" data-printer-status data-state={headerStatus}>{t(headerStatus)}</span>
+      {/if}
+    </div>
+    <div class="controls">
+      {#if camera}
+        <button type="button" data-camera-toggle aria-expanded={cameraOpen} onclick={toggleCamera}>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 7h11v10H3Z M14 10l7-3v10l-7-3" />
+          </svg>
+          {t('camera')}
+        </button>
+      {/if}
+      <button type="button" disabled={refreshing || uploading || controlBusy || dispatchBusy}
+        onclick={() => requestRefresh()}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M21 4v6h-6m6 0a9 9 0 1 0-2 8" />
         </svg>
@@ -603,55 +733,126 @@
     </div>
   </header>
 
-  {#if hmsLensNotice}
-    <section class="panel hms lens" data-hms-lens role="status">
-      <h2>{t('hmsLensTitle')}</h2>
-      <p><code>{hmsReports.find((report) => report.lensOnly).issues[0].code}</code> {t('hmsLens')}</p>
-      {#if hmsLensRestricted}
-        <p>{t('hmsLensControls')}</p>
-      {/if}
-    </section>
-  {:else if hmsBlocking}
-    <section class="panel hms blocking" data-hms-blocking role="alert">
-      <h2>{t('hmsTitle')}</h2>
-      <p>{t('hmsGuidance')}</p>
-      <ul>
-        {#each hmsIssues as issue (issue.code)}
-          <li><code>{issue.code}</code> {t(issue.advice)}</li>
-        {/each}
-        {#if hmsUnreadable}
-          <li>{t('hmsUnreadable')}</li>
-        {/if}
-      </ul>
+  {#if startUncertain && (dispatchStatus !== 'dispatchUncertain' || !picked)}
+    <section class="panel alert blocking" data-start-uncertain role="alert">
+      <h2>{t('startUncertainTitle')}</h2>
+      <p>{t('dispatchUncertain')}</p>
     </section>
   {/if}
 
-  {#if shownFleetAlert || controlsReady || shownControlsStatus}
-    <section class="panel controls-panel" aria-label={t('printControlsTitle')}>
+  {#if hmsLensNotice}
+    <section class="panel alert hms lens" data-hms-lens role="status">
+      <h2>{t('hmsLensTitle')}</h2>
+      <p>{t('hmsLensShort')}</p>
+      <p class="impact">{t(hmsLensRestricted || dispatchBlocked ? 'hmsLensControls' : 'hmsLensReview')}</p>
+      <details>
+        <summary>{t('hmsDetails')}</summary>
+        <p><code>{hmsReports.find((report) => report.lensOnly).issues[0].code}</code> {t('hmsLens')}</p>
+      </details>
+    </section>
+  {:else if hmsBlocking}
+    <section class="panel alert hms blocking" data-hms-blocking role="alert">
+      <h2>{t('hmsTitle')}</h2>
+      <p>{t('hmsGuidance')}</p>
+      {#if shownFleetAlert && shownFleetAlert !== 'controlsAlert'}
+        <p class="control-status">{t(shownFleetAlert)}</p>
+      {/if}
+      <p class="impact">{t('hmsImpact')}</p>
+      <details open>
+        <summary>{t('hmsDetails')}</summary>
+        <ul>
+          {#each hmsIssues as issue (issue.code)}
+            <li><code>{issue.code}</code> {t(issue.advice)}</li>
+          {/each}
+          {#if hmsUnreadable}
+            <li>{t('hmsUnreadable')}</li>
+          {/if}
+        </ul>
+      </details>
+    </section>
+  {/if}
+
+  <!-- Separate from the HMS notices: a lens notice must never hide another reported alert. -->
+  {#if shownFleetAlert && !hmsBlocking}
+    <section class="panel alert blocking" data-printer-alert>
+      <h2>{t('statusAttention')}</h2>
+      <p class="control-status" role="alert">{t(shownFleetAlert)}</p>
+      <p class="impact">{t('hmsImpact')}</p>
+    </section>
+  {/if}
+
+  {#if camera}
+    <section class="panel camera" aria-label={t('camera')} hidden={!cameraOpen}>
       <div class="bar">
-        <div>
-          <h2>{t('printControlsTitle')}</h2>
-          {#if controlsReady}<p>{t('printControlsGuidance')}</p>{/if}
+        <h2>{t('camera')}</h2>
+        {#if playing || !unplayable.includes(cameraStatus)}
+          <button type="button" onclick={() => (playing ? stopCamera() : play())}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d={playing ? 'M6 6h12v12H6Z' : 'M7 4l13 8-13 8Z'} />
+            </svg>
+            {t(playing ? 'cameraStop' : 'cameraPlay')}
+          </button>
+        {/if}
+      </div>
+      <p role="status">{cameraStatus ? t(cameraStatus) : ''}</p>
+      <div class="screen" role="img" aria-label={t('cameraAlt')} hidden={!live}>
+        <canvas bind:this={screen} width="0" height="0"></canvas>
+      </div>
+    </section>
+  {/if}
+
+  {#if activeCard}
+    <section class="panel job active controls-panel"
+      aria-label={t(job || currentImage ? 'jobThumbnailCurrent' : 'printControlsTitle')}>
+      <div class="job-main">
+        {#if currentImage}
+          <img data-job-thumbnail src={currentImage.url} alt={t('jobThumbnailCurrentAlt')}
+            title={t('jobThumbnailNote')} onerror={() => showJobThumbnail(null)} />
+        {/if}
+        <div class="job-info">
+          {#if job || currentImage}
+            <p class="tag">{t('jobThumbnailCurrent')}{job && job.progress !== null
+              ? ` · ${t('jobProgress', { percent: job.progress })}` : ''}</p>
+          {:else}
+            <p class="tag">{t('printControlsTitle')}</p>
+          {/if}
+          {#if job?.name}
+            <h2><bdi>{job.name}</bdi></h2>
+          {/if}
+          {#if job && job.progress !== null}
+            <progress max="100" value={job.progress} aria-label={t('jobThumbnailCurrent')}></progress>
+          {/if}
+          {#if job && job.remaining}
+            <p>{timeLeft(job.remaining)}</p>
+          {/if}
         </div>
         {#if controlsReady}
-          <div class="control-actions" aria-label={t('printControlsActions')}>
+          <div class="control-actions" role="group" aria-label={t('printControlsActions')}>
             {#if controlsSnapshot.available.pause}
-              <button type="button" data-action="pause" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('pause')}>{t('pausePrint')}</button>
+              <button type="button" data-action="pause" disabled={controlBusy || dispatchBusy || uploading || refreshing}
+                onclick={() => chooseControl('pause')}>{t('pausePrint')}</button>
             {/if}
             {#if controlsSnapshot.available.resume}
-              <button type="button" data-action="resume" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('resume')}>{t('resumePrint')}</button>
+              <button type="button" data-action="resume" disabled={controlBusy || dispatchBusy || uploading || refreshing}
+                onclick={() => chooseControl('resume')}>{t('resumePrint')}</button>
             {/if}
             {#if controlsSnapshot.available.stop}
-              <button type="button" class="danger" data-action="stop" disabled={controlBusy || dispatchBusy || uploading || refreshing} onclick={() => chooseControl('stop')}>{t('stopPrint')}</button>
+              <button type="button" class="danger" data-action="stop"
+                disabled={controlBusy || dispatchBusy || uploading || refreshing}
+                onclick={() => chooseControl('stop')}>{t('stopPrint')}</button>
             {/if}
           </div>
         {/if}
       </div>
-      {#if shownFleetAlert}
-        <p class="control-status" role="alert">{t(shownFleetAlert)}</p>
+      {#if controlsReady}
+        <p class="guidance">{t('printControlsGuidance')}</p>
       {/if}
-      {#if shownControlsStatus}
-        <p class="control-status" role="status">{t(shownControlsStatus)}</p>
+      {#if controlsMessage}
+        <p class="control-status" role="status">{t(controlsMessage)}</p>
+      {/if}
+      {#if controlsMissing}
+        <button type="button" data-controls-refresh disabled={dispatchBusy || uploading}
+          onclick={() => loadControls(printer)}>{t('controlsReload')}</button>
       {/if}
       {#if controlAction && controlsActionReady}
         <div class="control-confirm" role="dialog" aria-label={t('controlConfirmTitle')}>
@@ -671,118 +872,108 @@
         </div>
       {/if}
     </section>
+  {:else if controlsMessage}
+    <section class="panel controls-panel message" aria-label={t('printControlsTitle')}>
+      <p class="control-status" role="status">{t(controlsMessage)}</p>
+    </section>
   {/if}
 
-  {#if shownJobImage}
-    {@const title = t(shownJobImage.current ? 'jobThumbnailCurrent' : 'jobThumbnailLast')}
-    <section class="panel job" aria-label={title}>
-      <img data-job-thumbnail src={shownJobImage.url}
-        alt={t(shownJobImage.current ? 'jobThumbnailCurrentAlt' : 'jobThumbnailLastAlt')}
+  {#if lastImage}
+    <section class="panel job last" aria-label={t('jobThumbnailLast')}>
+      <img data-job-thumbnail src={lastImage.url} alt={t('jobThumbnailLastAlt')}
         onerror={() => showJobThumbnail(null)} />
-      <div>
-        <h2>{title}</h2>
+      <div class="job-info">
+        <h2>{t('jobThumbnailLast')}</h2>
         <p>{t('jobThumbnailNote')}</p>
       </div>
     </section>
   {/if}
 
-  {#if printer && selected && !uploading && !controlBusy && !controlAction && !refreshing}
-    <Dispatch {host} {printer} file={selected} blocked={dispatchBlocked} {revokeReceipt}
-      onLock={(locked) => (dispatchBusy = locked)}
-      onStarted={() => { thumbnails?.clear(); loadControls(printer); }} />
-  {/if}
-
-  {#if camera}
-    <section class="panel camera" aria-label={t('camera')}>
-      <div class="bar">
-        <h2>{t('camera')}</h2>
-        {#if playing || !unplayable.includes(cameraStatus)}
-          <button type="button" onclick={() => (playing ? stopCamera() : play())}>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d={playing ? 'M6 6h12v12H6Z' : 'M7 4l13 8-13 8Z'} />
-            </svg>
-            {t(playing ? 'cameraStop' : 'cameraPlay')}
-          </button>
-        {/if}
-      </div>
-      <p role="status">{cameraStatus ? t(cameraStatus) : ''}</p>
-      <div class="screen" role="img" aria-label={t('cameraAlt')} hidden={!live}>
-        <canvas bind:this={screen} width="0" height="0"></canvas>
-      </div>
-    </section>
-  {/if}
-
-  {#if uploadInspection?.writable || uploadStatus}
-    <section class="panel upload" aria-label={t('uploadTitle')} ondragenter={dragUpload} ondragover={dragUpload}
-      ondragleave={dragUpload} ondrop={dragUpload}>
-      <div class="upload-head">
-        <div>
-          <h2>{t('uploadTitle')}</h2>
-          <p>{t('uploadStockPicker')}</p>
-          <p>{t('uploadLimit')}</p>
-        </div>
-        {#if canChooseUpload}
-          <label class:dragging={uploadDragging} class="dropzone">
-            <input type="file" accept=".3mf" aria-label={t('uploadChoose')} onchange={chooseUpload} />
-            <strong>{t('uploadChoose')}</strong>
-            <span>{t('uploadDrop')}</span>
-          </label>
-        {/if}
-      </div>
-      {#if uploadStatus === 'uploadConfirm' && uploadFile}
-        <div class="upload-confirm">
-          <p>{t('uploadConfirm', { printer: label(printer), name: uploadFile.name })}</p>
-          <div class="upload-actions">
-            <button type="button" class="primary" onclick={upload}>{t('uploadStart')}</button>
-            <button type="button" onclick={() => { uploadFile = null; uploadStatus = ''; }}>{t('uploadCancel')}</button>
-          </div>
-        </div>
-      {:else if uploadStatus === 'uploading' || uploadStatus === 'uploadVerifying'}
-        <div class="upload-progress" role="status" aria-live="polite">
-          <p>{t('uploadProgress', { phase: t(`uploadPhase_${uploadPhase}`), sent: size(uploadSent), total: size(uploadTotal) })}</p>
-          <progress max={uploadTotal || 1} value={uploadSent}></progress>
-          {#if uploadStatus === 'uploading'}
-            <button type="button" disabled={uploadCancelling} onclick={stopUpload}>{t('uploadCancel')}</button>
-          {/if}
-        </div>
-      {:else if uploadStatus}
-        <p class="upload-result" role="status">{t(uploadStatus)}</p>
-      {/if}
-    </section>
-  {/if}
-
-  {#if status}
+  {#if status && status !== 'empty'}
     <div class="notice panel">
       <p role="status">{t(status)}</p>
       {#if errors.includes(status)}
-        <button type="button" disabled={controlBusy || dispatchBusy || refreshing || uploading} onclick={() => refresh()}>{t('retry')}</button>
+        <button type="button" disabled={controlBusy || dispatchBusy || refreshing || uploading}
+          onclick={() => requestRefresh()}>{t('retry')}</button>
       {/if}
     </div>
-  {:else if files.length}
-    <div class="columns">
-      <section class="panel" aria-label={t('root')}>
+  {/if}
+
+  {#if files.length || status === 'empty' || uploadInspection?.writable || uploadStatus}
+    <div class="columns" data-picked={picked && selected ? 'yes' : 'no'}>
+      <!-- The whole library is the drop target; the picker below is the keyboard route. -->
+      <section class="panel lib" aria-label={t('root')} bind:this={library} ondragenter={dragUpload}
+        ondragover={dragUpload} ondragleave={dragUpload} ondrop={dragUpload}>
         <div class="tools">
           <div class="summary">
-            <h2>{t('root')}</h2>
-            <span role="status">{t(visible.length === files.length ? 'count' : 'matches', {
-              count: visible.length, total: files.length,
-            })}</span>
+            <h2>{t('title')}</h2>
+            {#if files.length}
+              <span role="status">{t(visible.length === files.length ? 'count' : 'matches', {
+                count: visible.length, total: files.length,
+              })}</span>
+            {/if}
+            <span class="badge">{t(uploadInspection?.writable ? 'browser' : 'readOnly')}</span>
           </div>
-          <div class="filters">
-            <input type="search" aria-label={t('search')} placeholder={t('search')} value={query} oninput={search} />
-            <select aria-label={t('sort')} bind:value={sort}>
-              {#each ['dateDesc', 'dateAsc', 'nameAsc', 'nameDesc', 'sizeDesc', 'sizeAsc'] as key}
-                <option value={key}>{t(key)}</option>
-              {/each}
-            </select>
-          </div>
+          {#if files.length}
+            <div class="filters">
+              <input type="search" aria-label={t('search')} placeholder={t('search')} value={query} oninput={search} />
+              <select aria-label={t('sort')} bind:value={sort}>
+                {#each ['dateDesc', 'dateAsc', 'nameAsc', 'nameDesc', 'sizeDesc', 'sizeAsc'] as key}
+                  <option value={key}>{t(key)}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
         </div>
-        {#if visible.length}
+
+        {#if uploadInspection?.writable || uploadStatus}
+          <div class="upload" role="group" aria-label={t('uploadTitle')}>
+            {#if canChooseUpload}
+              <label class:dragging={uploadDragging} class="dropzone">
+                <input type="file" accept=".3mf" aria-label={t('uploadChoose')} onchange={chooseUpload} />
+                <strong>{t('uploadChoose')}</strong>
+                <span>{t('uploadDrop')}</span>
+              </label>
+            {/if}
+            {#if uploadStatus === 'uploadConfirm' && uploadFile}
+              <div class="upload-confirm">
+                <p>{t('uploadConfirm', { printer: label(printer), name: uploadFile.name })}</p>
+                <div class="upload-actions">
+                  <button type="button" class="primary" onclick={upload}>{t('uploadStart')}</button>
+                  <button type="button" onclick={() => { uploadFile = null; uploadStatus = ''; }}>
+                    {t('uploadCancel')}</button>
+                </div>
+              </div>
+            {:else if uploadStatus === 'uploading' || uploadStatus === 'uploadVerifying'}
+              <div class="upload-progress" role="status" aria-live="polite">
+                <p>{t('uploadProgress', { phase: t(`uploadPhase_${uploadPhase}`), sent: size(uploadSent),
+                  total: size(uploadTotal) })}</p>
+                <progress max={uploadTotal || 1} value={uploadSent}></progress>
+                {#if uploadStatus === 'uploading'}
+                  <button type="button" disabled={uploadCancelling} onclick={stopUpload}>{t('uploadCancel')}</button>
+                {/if}
+              </div>
+            {:else if uploadStatus}
+              <p class="upload-result" role="status">{t(uploadStatus)}</p>
+            {/if}
+            {#if uploadInspection?.writable}
+              <p class="upload-note">{t('uploadStockPicker')} {t('uploadLimit')}</p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if status === 'empty'}
+          <div class="notice">
+            <p role="status">{t(status)}</p>
+          </div>
+        {:else if files.length && visible.length}
           <div class="list" role="radiogroup" aria-label={t('files')}>
             {#each visible as file (file.path)}
               <label class:current={selected === file}>
-                <input type="radio" name={id} checked={selected === file} disabled={dispatchBusy || uploading || controlBusy}
-                  onchange={() => select(file)} />
+                <input type="radio" name={id} checked={selected === file}
+                  disabled={dispatchBusy || uploading || controlBusy} onchange={() => select(file)}
+                  onclick={openFile} onkeydown={listKey} onkeyup={() => (arrowing = false)}
+                  onpointerdown={() => (arrowing = false)} />
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 2 2 7l10 5 10-5L12 2ZM2 12l10 5 10-5M2 17l10 5 10-5" />
                 </svg>
@@ -791,51 +982,83 @@
               </label>
             {/each}
           </div>
-        {:else}
+        {:else if files.length}
           <p class="notice" role="status">{t('noMatches')}</p>
         {/if}
       </section>
 
       {#if selected}
-        <section class="panel detail" aria-label={t('details')}>
-          <h2><bdi>{selected.name}</bdi></h2>
-          <p>{size(selected.size)}</p>
-          <div class="preview" aria-live="polite">
-            {#if image}
-              {#key image}
-                <img src={image} alt={t('previewAlt', { name: selected.name })}
-                  onerror={(event) => {
-                    if (event.currentTarget.src === image) {
-                      select(selected);
-                      previewStatus = 'noPreview';
-                    }
-                  }} />
-              {/key}
-            {:else if previewStatus}
-              <p>{t(previewStatus)}</p>
-            {:else}
-              <button type="button" class="primary" disabled={uploading || dispatchBusy} onclick={preview} aria-describedby="{id}-cost">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                  <circle cx="8.5" cy="8.5" r="1.5" />
-                  <path d="m4 19 5-5 3 3 5-6 4 4" />
-                </svg>
-                {t('preview')}
-              </button>
-              <p id="{id}-cost">{t('cost')}</p>
-            {/if}
+        <section class="panel detail" aria-label={t('details')} onfocusin={() => (picked = true)}>
+          <button type="button" class="back" data-change-file disabled={dispatchBusy} bind:this={changeButton}
+            onclick={changeFile}>‹ {t('title')} · {t('changeFile')}</button>
+          <div class="detail-head">
+            <span class="tag">{t(reviewing ? 'printReview' : 'selectedFile')}</span>
+            <small>{size(selected.size)}</small>
           </div>
+          <h2><bdi>{selected.name}</bdi></h2>
+          {#if dispatchMounted}
+            <Dispatch {host} {printer} file={selected} name={label(printer)} blocked={dispatchBlocked}
+              occupied={printerOccupied} {revokeReceipt} preview={previewArea} bind:this={dispatchView}
+              onReview={() => select(selected)} onView={viewDispatch}
+              onLock={(locked) => (dispatchBusy = locked)}
+              onStarted={() => { thumbnails?.clear(); loadControls(printer); }} />
+          {:else}
+            {@render previewArea()}
+          {/if}
+          {#if dispatchBlocked}
+            <p class="held">{t('dispatchBlockedHint')}</p>
+          {:else if job && ['statusPrinting', 'statusPaused'].includes(headerStatus)
+              && dispatchStatus !== 'dispatchStarted'}
+            <p class="note">{t('reviewBusyHint')}</p>
+          {/if}
         </section>
+      {:else if files.length}
+        <div class="panel detail notice placeholder">
+          <h2>{t('selectFile')}</h2>
+          <p>{t('selectFileHint')}</p>
+        </div>
       {/if}
     </div>
   {/if}
 </div>
+
+{#snippet previewArea()}
+  <div class="preview" aria-live="polite">
+    {#if image}
+      {#key image}
+        <img src={image} alt={t('previewAlt', { name: selected.name })}
+          onerror={(event) => {
+            if (event.currentTarget.src === image) {
+              select(selected);
+              previewStatus = 'noPreview';
+            }
+          }} />
+      {/key}
+      <span class="stamp">{t('previewStamp')}</span>
+    {:else if previewStatus}
+      <p>{t(previewStatus)}</p>
+    {:else}
+      <button type="button" data-preview-only disabled={uploading || dispatchBusy} onclick={preview}
+        aria-describedby="{id}-cost">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <circle cx="8.5" cy="8.5" r="1.5" />
+          <path d="m4 19 5-5 3 3 5-6 4 4" />
+        </svg>
+        {t('preview')}
+      </button>
+      <p id="{id}-cost">{t('cost')}</p>
+    {/if}
+  </div>
+{/snippet}
 
 <style>
   .browser {
     container-type: inline-size;
     box-sizing: border-box;
     width: 100%;
+    max-width: 78rem;
+    margin-inline: auto;
     min-width: 0;
     padding: clamp(.75rem, 1.5vw, 1.75rem);
     color: var(--foreground, CanvasText);
@@ -844,28 +1067,37 @@
     overflow-wrap: anywhere;
     --line: 1px solid var(--border, #8886);
   }
-  h1, h2, p { margin: 0; }
-  h1 { font-size: 1.5rem; font-weight: 700; }
+  h1, h2, p, ul { margin: 0; }
+  h1 { font-size: 1.35rem; font-weight: 700; min-width: 0; }
   h2 { font-size: 1rem; font-weight: 650; }
-  header, .title, .controls, .summary, .filters, button {
+  [hidden] { display: none !important; }
+  header, .identity, .controls, .summary, .filters, button {
     display: flex;
     align-items: center;
     gap: .65rem;
   }
-  header, .summary { justify-content: space-between; flex-wrap: wrap; }
-  header { margin-bottom: 1rem; }
-  .title { flex-wrap: wrap; }
+  header { justify-content: space-between; flex-wrap: wrap; margin-bottom: 1rem; }
+  .identity { flex-wrap: wrap; min-width: 0; }
+  .identity select { max-width: 20rem; font-weight: 700; }
+  .hidden-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .controls { flex-wrap: wrap; max-width: 100%; min-width: 0; }
+  .status, .badge { padding: .15rem .6rem; border-radius: 2rem; font-size: .8rem; font-weight: 600; border: var(--line); }
+  .status::before { content: ''; display: inline-block; width: .45rem; height: .45rem; margin-right: .35rem;
+    border-radius: 50%; background: currentColor; vertical-align: middle; }
+  .status:is([data-state=statusIdle], [data-state=statusPrinting], [data-state=statusFinished]) {
+    background: var(--success-surface, transparent); color: var(--success-text, inherit); border-color: transparent; }
+  .status[data-state=statusPaused] { background: var(--warning-surface, transparent);
+    color: var(--warning-text, inherit); border-color: transparent; }
+  .status:is([data-state=statusAttention], [data-state=statusError]) {
+    background: var(--destructive-surface, transparent); color: var(--destructive-text, inherit);
+    border-color: var(--destructive, #c33); }
   svg { width: 1.2rem; height: 1.2rem; fill: none; stroke: currentColor; stroke-width: 1.75;
     stroke-linecap: round; stroke-linejoin: round; flex: none; }
-  .title svg { width: 1.75rem; height: 1.75rem; }
-  .badge { padding: .15rem .5rem; border-radius: .4rem; font-size: .8rem; font-weight: 600;
-    background: var(--card, Canvas); border: var(--line); }
-  .controls { max-width: 100%; min-width: 0; }
-  .controls :is(select, bdi) { max-width: 20rem; }
   button, select, input[type=search] {
     box-sizing: border-box;
     min-height: 2.65rem;
     min-width: 0;
+    max-width: 100%;
     font: inherit;
     color: inherit;
     background: var(--card, Canvas);
@@ -873,105 +1105,129 @@
     border-radius: .5rem;
     padding: .45rem .7rem;
   }
-  button, select, label { cursor: pointer; }
+  button, select, label, summary { cursor: pointer; }
   button { flex: none; justify-content: center; font-weight: 600; }
   button:disabled { cursor: default; opacity: .65; }
   button:enabled:hover { background: var(--secondary-hovered, #8882); }
   button.primary { background: var(--primary-fill, #fa6831); color: var(--primary-foreground, #111);
     border-color: transparent; padding-inline: 1.25rem; }
   button.primary:hover { background: var(--primary-hovered, #ff7b4a); }
-  :is(button, select, input):focus-visible, label:has(:focus-visible) {
+  :is(button, select, input, summary):focus-visible, label:has(:focus-visible) {
     outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px;
   }
-  .columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
-  .panel { background: var(--card, Canvas); border: var(--line); border-radius: .8rem; min-width: 0; }
-  .columns > :only-child { grid-column: 1 / -1; }
+  .panel { box-sizing: border-box; background: var(--card, Canvas); border: var(--line); border-radius: .8rem;
+    min-width: 0; }
+  .alert, .camera, .job, .controls-panel, .notice.panel { margin-bottom: 1rem; }
+  .alert { padding: .8rem 1rem; font-size: .875rem; }
+  .alert.lens { border-color: var(--warning, #c80); background: var(--warning-surface, var(--card, Canvas));
+    border-inline-start-width: .3rem; }
+  .alert.blocking { border-color: var(--destructive, #c33); background: var(--destructive-surface, var(--card, Canvas));
+    border-inline-start-width: .3rem; }
+  .alert h2 { font-size: .95rem; }
+  .alert.lens h2 { color: var(--warning-text, inherit); }
+  .alert.blocking h2 { color: var(--destructive-text, inherit); }
+  .alert p { margin-top: .25rem; }
+  .alert .impact { font-weight: 650; }
+  .alert details { margin-top: .35rem; }
+  .alert ul { margin-top: .35rem; padding-inline-start: 1.2rem; }
+  .alert code { font-weight: 600; white-space: nowrap; }
+  .camera { padding: .6rem 1rem; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
+  .camera p { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .camera p:not(:empty) { margin-top: .5rem; }
+  .screen { margin-top: .6rem; border-radius: .55rem; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: auto; max-height: 50dvh; object-fit: contain; }
+  .controls-panel, .job.last { padding: .8rem 1rem; }
+  .job.active { border-color: var(--control-on, #4e81f8); }
+  .job-main, .job.last { display: flex; flex-wrap: wrap; align-items: center; gap: .9rem; }
+  .job img { flex: none; width: 6rem; height: 6rem; object-fit: contain; border: var(--line); border-radius: .55rem;
+    background: var(--surface, #8881); }
+  .job.last { background: var(--surface, var(--card, Canvas)); }
+  .job.last img { width: 4rem; height: 4rem; }
+  .job-info { flex: 1 1 10rem; min-width: 0; }
+  .job-info p, .guidance, .control-status { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .job-info progress { display: block; width: 100%; height: .5rem; margin-block: .35rem;
+    accent-color: var(--progress, var(--control-on, #4e81f8)); }
+  .tag { font-size: .75rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted-foreground, inherit); }
+  .guidance, .job .control-status, [data-controls-refresh] { margin-top: .5rem; }
+  .alert .control-status { color: inherit; font-weight: 600; }
+  .control-actions, .control-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+  .control-actions .danger { border-color: var(--destructive, #c33); }
+  .control-confirm { margin-top: .8rem; padding-top: .8rem; border-top: var(--line); }
+  .control-confirm > p { margin-bottom: .65rem; }
+  .stop-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .65rem; }
+  .stop-confirm input { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 2.4rem; font: inherit;
+    color: inherit; background: var(--card, Canvas); border: 1px solid var(--input, #888); border-radius: .5rem;
+    padding: .4rem .6rem; }
+  .columns { display: grid; grid-template-columns: minmax(15rem, 2fr) minmax(0, 3fr); gap: 1rem; align-items: start; }
+  .lib { overflow: hidden; }
   .tools, .detail { padding: 1rem; }
-  .summary { margin-bottom: .75rem; }
-  .summary span, .detail > p, .list label span, .preview p { color: var(--muted-foreground, inherit); font-size: .875rem; }
-  .filters input { flex: 1 1 12rem; }
-  .filters select { flex: 0 0 auto; }
-  .list { max-height: 60dvh; overflow: auto; border-top: var(--line); border-radius: 0 0 .75rem .75rem; }
+  .summary { flex-wrap: wrap; }
+  .summary .badge { margin-inline-start: auto; }
+  .summary span:not(.badge), .list label span, .preview p { color: var(--muted-foreground, inherit);
+    font-size: .875rem; }
+  .filters { flex-wrap: wrap; gap: .45rem; margin-top: .75rem; }
+  .filters input { flex: 1 1 9rem; }
+  .filters select { flex: 1 1 auto; }
+  .upload { padding: 0 1rem .8rem; }
+  .dropzone { box-sizing: border-box; position: relative; width: 100%; min-width: 0; min-height: 3.5rem; display: grid;
+    grid-template-columns: minmax(0, 1fr); place-items: center; align-content: center; gap: .1rem; text-align: center;
+    border: 2px dashed var(--input, #888); border-radius: .6rem; padding: .5rem .75rem; }
+  .dropzone span, .dropzone strong { pointer-events: none; }
+  .dropzone span, .upload-note, .upload-result { color: var(--muted-foreground, inherit); font-size: .8rem; }
+  .dropzone input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .dropzone:has(:focus-visible), .dropzone.dragging { outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px; }
+  .dropzone.dragging { background: var(--accent, #8882); }
+  .upload-note, .upload-result { margin-top: .45rem; }
+  .upload-result { font-size: .875rem; }
+  .upload-confirm, .upload-progress { margin-top: .6rem; }
+  .upload-actions, .upload-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+  .upload-actions { margin-top: .5rem; }
+  .upload-progress p { flex: 1 1 100%; }
+  .upload-progress progress { flex: 1 1 8rem; min-width: 0; }
+  .list { max-height: clamp(15rem, 58dvh, 38rem); overflow: auto; border-top: var(--line); }
   .list label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .7rem; align-items: center;
     padding: .85rem 1rem; position: relative; }
   .list label + label { border-top: var(--line); }
   .list label:hover { background: var(--accent, #8882); }
   .list label input { position: absolute; width: 1px; height: 1px; opacity: 0; }
   .list label:has(:focus-visible) { outline-offset: -3px; }
-  .list label bdi { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  .list label bdi { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .list label span { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .list label.current { background: var(--selected, #4e81f82b); color: var(--selected-foreground, inherit);
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
   .list label.current span { color: inherit; }
-  .controls-panel { margin-bottom: 1rem; padding: .8rem 1rem; }
-  .job { display: flex; align-items: center; gap: .9rem; margin-bottom: 1rem; padding: .8rem 1rem; }
-  .job img { flex: none; width: 6rem; height: 6rem; object-fit: contain; border: var(--line); border-radius: .55rem;
-    background: var(--surface, #8881); }
-  .job div { min-width: 0; }
-  .job p { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
-  .hms { margin-bottom: 1rem; padding: .8rem 1rem; }
-  .hms.lens { border-inline-start: .3rem solid var(--warning, #c80); }
-  .hms.blocking { border-inline-start: .3rem solid var(--destructive, #c33); }
-  .hms p { margin-top: .25rem; font-size: .875rem; }
-  .hms ul { margin: .4rem 0 0; padding-inline-start: 1.2rem; font-size: .875rem; }
-  .hms code { font-weight: 600; white-space: nowrap; }
-  .controls-panel p { color: var(--muted-foreground, inherit); font-size: .875rem; }
-  .control-actions, .control-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
-  .control-actions .danger { border-color: var(--destructive, #c33); }
-  .control-confirm { margin-top: .8rem; padding-top: .8rem; border-top: var(--line); }
-  .control-confirm > p { margin-bottom: .65rem; }
-  .stop-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .65rem; }
-  .stop-confirm input { min-height: 2.4rem; font: inherit; color: inherit; background: var(--card, Canvas);
-    border: 1px solid var(--input, #888); border-radius: .5rem; padding: .4rem .6rem; }
-  .camera { margin-bottom: 1rem; padding: .6rem 1rem; }
-  .upload { margin-bottom: 1rem; padding: 1rem; }
-  .upload-head, .upload-actions, .upload-progress { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
-  .upload-head { justify-content: space-between; }
-  .upload-head p, .upload-result { color: var(--muted-foreground, inherit); font-size: .875rem; margin-top: .25rem; }
-  .dropzone { box-sizing: border-box; position: relative; width: min(100%, 22rem); min-width: 0; min-height: 5.5rem; display: grid;
-    grid-template-columns: minmax(0, 1fr); place-items: center; align-content: center; gap: .25rem;
-    text-align: center; overflow-wrap: anywhere; font: inherit; color: inherit;
-    background: var(--card, Canvas); border: 2px dashed var(--input, #888); border-radius: .6rem; padding: .7rem 1rem; cursor: pointer; }
-  .dropzone span, .dropzone strong { pointer-events: none; }
-  .dropzone span { color: var(--muted-foreground, inherit); font-size: .875rem; }
-  .dropzone input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .dropzone:has(:focus-visible), .dropzone.dragging { outline: 2px solid var(--ring, #4e81f8); outline-offset: 2px; }
-  .dropzone.dragging { background: var(--accent, #8882); }
-  .upload-confirm, .upload-progress { margin-top: .8rem; }
-  .upload-confirm p { overflow-wrap: anywhere; }
-  .upload-progress { justify-content: flex-start; }
-  .upload-progress p { flex: 1 1 100%; }
-  .upload-progress progress { flex: 1 1 12rem; min-width: 8rem; }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; }
-  .camera p { color: var(--muted-foreground, inherit); font-size: .875rem; }
-  .camera p:not(:empty) { margin-top: .5rem; }
-  .screen { margin-top: .6rem; border-radius: .55rem; overflow: hidden; background: #000; }
-  canvas { display: block; width: 100%; height: auto; max-height: 50dvh; object-fit: contain; }
-  .detail h2 { white-space: pre-wrap; margin-bottom: .25rem; }
-  .notice, .preview { display: grid; place-items: center; align-content: center; text-align: center;
-    padding: 1.5rem 1rem; min-height: 10rem; gap: .9rem; }
+  .detail-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem;
+    color: var(--muted-foreground, inherit); }
+  .detail h2 { white-space: pre-wrap; margin-top: .25rem; font-size: 1.1rem; }
+  .back { display: none; margin-bottom: .8rem; }
+  .notice { display: grid; place-items: center; align-content: center; text-align: center; padding: 1.5rem 1rem;
+    min-height: 8rem; gap: .9rem; }
   .notice p { max-width: 48ch; }
-  .preview { background: var(--surface, #8881); border-radius: .55rem; margin-top: 1rem; min-height: 14rem; }
+  .placeholder { min-height: 14rem; color: var(--muted-foreground, inherit); margin: 0; }
+  .preview { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center;
+    align-content: center; text-align: center; gap: .75rem; min-height: 12rem; margin-top: .8rem;
+    padding: 1rem; box-sizing: border-box; background: var(--surface, #8881); border: var(--line);
+    border-radius: .6rem; }
   .preview p { max-width: 34ch; text-wrap: pretty; }
-  .preview img { width: 100%; max-height: 48dvh; object-fit: contain; }
-  @container (width < 48rem) {
-    .columns { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
-    .list { max-height: clamp(9rem, 30dvh, 18rem); }
-    .preview { min-height: 8rem; padding-block: 1rem; }
-    .preview img { max-height: 22dvh; }
-    canvas { max-height: 35dvh; }
-  }
-  @container (width < 32rem) {
-    .controls { width: 100%; justify-content: space-between; }
-    .controls select { flex: 1; }
-    .filters { flex-wrap: wrap; gap: .45rem; }
-    .filters input { flex-basis: 9rem; font-size: 1rem; }
-    .filters select { flex: 1 1 auto; }
+  .preview img { width: 100%; max-height: 42dvh; object-fit: contain; }
+  .stamp { justify-self: start; padding: .15rem .45rem; border-radius: .35rem; font-size: .75rem;
+    background: var(--card, Canvas); color: var(--muted-foreground, inherit); }
+  .held { margin-top: .8rem; color: var(--destructive-text, inherit); font-weight: 600; font-size: .875rem; }
+  .note { margin-top: .8rem; color: var(--muted-foreground, inherit); font-size: .875rem; }
+  @container (width <= 650px) {
+    .columns { grid-template-columns: minmax(0, 1fr); }
+    .columns[data-picked=yes] .lib, .columns[data-picked=no] .detail { display: none; }
+    .back { display: inline-flex; }
+    .list { max-height: none; }
+    .preview { min-height: 9rem; }
+    .preview img { max-height: 30dvh; }
     .tools, .detail, .list label { padding: .75rem; }
-    .camera, .controls-panel, .hms, .job { padding: .5rem .75rem; }
+    .upload { padding: 0 .75rem .75rem; }
+    .alert, .camera, .controls-panel, .job.last { padding: .6rem .75rem; }
+    .filters input { font-size: 1rem; }
     .job img { width: 4.5rem; height: 4.5rem; }
-    .upload { padding: .75rem; }
-    .upload-head { align-items: stretch; }
-    .dropzone { width: 100%; }
+    canvas { max-height: 35dvh; }
   }
 </style>

@@ -153,6 +153,40 @@ export function hmsReport(device) {
   };
 }
 
+const statusKeys = new Map([['IDLE', 'statusIdle'], ['BUSY', 'statusBusy'], ['PRINTING', 'statusPrinting'],
+  ['PAUSED', 'statusPaused'], ['FINISHED', 'statusFinished'], ['STOPPED', 'statusStopped'], ['ERROR', 'statusError']]);
+
+/** The message key of the header's status, or '' when the printer reports nothing known. Display only. */
+export function printerStatus(device, { offline = false, attention = false } = {}) {
+  if (offline) return 'statusOffline';
+  if (attention) return 'statusAttention';
+  return statusKeys.get(device?.state?.['/state']) ?? '';
+}
+
+/**
+ * What the printer or host reports about a running job, or null when neither says one runs. Display only: nothing here
+ * enables an action. Missing or implausible readings are left out, never guessed.
+ */
+export function activeJob(device, fallbackName = '') {
+  const state = device?.state;
+  const job = device?.job;
+  if (!state || !(state['/state'] === 'PRINTING' || state['/state'] === 'PAUSED' || job?.running === true)) return null;
+  const text = value => (typeof value === 'string' ? value : '');
+  const number = value => (Number.isFinite(value) && value >= 0 ? value : null);
+  const progress = number(state['/job/progress'] ?? job?.progress);
+  return {
+    name: text(state['/job/display']) || text(job?.display_name) || text(fallbackName),
+    progress: progress === null || progress > 100 ? null : Math.round(progress),
+    remaining: number(state['/job/time_remaining']),
+  };
+}
+
+/** True when a report shows the printer or a job is no longer at rest, so no print may be reviewed or started. */
+export function occupied(device) {
+  const state = device?.state?.['/state'];
+  return state !== undefined && !states.has(state) || device?.job?.running === true;
+}
+
 /** The alert-relevant part of a device, to tell whether the host's fleet has changed since a fresh read. */
 export function alertKey(device) {
   const state = device?.state;
