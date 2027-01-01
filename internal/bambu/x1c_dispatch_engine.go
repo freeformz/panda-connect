@@ -35,6 +35,7 @@ type x1cDispatchPending struct {
 	started                                time.Time
 	sequence, expectedSubtask, previousJob string
 	ack, previousStopped                   bool
+	lensNotice                             bool // The start was granted over the tolerated lens notice.
 	jobID                                  string
 	done                                   chan struct{}
 	closed, failed                         bool
@@ -77,6 +78,10 @@ func dispatchFields(frame []byte) dispatchReportFields {
 	if json.Unmarshal(frame, &envelope) != nil {
 		return nil
 	}
+	// The one tolerated HMS list must be the frame's only statement. An ambiguous frame stays a fault.
+	if x1cdispatch.LensNoticeOnly(envelope.Print["hms"]) && !x1cdispatch.UnambiguousReport(frame) {
+		envelope.Print["hms"] = json.RawMessage("null")
+	}
 	return envelope.Print
 }
 
@@ -99,6 +104,31 @@ func (f dispatchReportFields) clean(full bool) bool {
 	return true
 }
 
+// tolerateLensNotice returns fields for a reviewed dispatch to judge with clean: the tolerated lens notice becomes an
+// empty hms list, if the print_error beside it is a numeric 0. Only a delta may omit print_error. Anything else is
+// returned unchanged. Stopped and control evidence never use this.
+func (f dispatchReportFields) tolerateLensNotice(full bool) dispatchReportFields {
+	printError := f["print_error"]
+	if !x1cdispatch.LensNoticeOnly(f["hms"]) || (string(printError) != "0" && (full || printError != nil)) {
+		return f
+	}
+	out := maps.Clone(f)
+	out["hms"] = json.RawMessage("[]")
+	return out
+}
+
+// judged returns a report or reply for this start as clean should see it, or nil if it contradicts the notice the
+// start was granted over. The grant lasts for this one start, through preparation to the matching report.
+func (p *x1cDispatchPending) judged(f dispatchReportFields, full bool) dispatchReportFields {
+	if !p.lensNotice {
+		return f
+	}
+	if raw := f["print_error"]; (full || raw != nil) && string(raw) != "0" {
+		return nil
+	}
+	return f.tolerateLensNotice(full)
+}
+
 // Deltas can invalidate a full snapshot, never renew one. A partial AMS or virtual-tray update is not
 // enough to prove the prior loading still holds. A later full report cannot resurrect an old review.
 func (e *x1cDispatchEngine) observe(frame []byte, patches []connectorapi.StatePatch, full bool, at time.Time) {
@@ -115,8 +145,12 @@ func (e *x1cDispatchEngine) observe(frame []byte, patches []connectorapi.StatePa
 			evidence[patch.Path] = x1cRaw(patch.Value)
 		}
 	}
+	// The notice is part of the evidence: a full report that changes it ends a review, and a delta cannot introduce it.
+	if x1cdispatch.LensNoticeOnly(fields["hms"]) {
+		evidence["hms"] = "lens notice"
+	}
 	state, gcode := evidence["/state"], x1cRaw(fields["gcode_state"])
-	safe := fields != nil && fields.clean(full) && !at.IsZero()
+	safe := fields != nil && fields.tolerateLensNotice(full).clean(full) && !at.IsZero()
 	var inventory x1cdispatch.Inventory
 	if full {
 		var err error
@@ -127,7 +161,8 @@ func (e *x1cDispatchEngine) observe(frame []byte, patches []connectorapi.StatePa
 		// Only x1cStopped publishes STOPPED, and only for a clean FAILED full report. Its job stays failed.
 		stopped := state == x1cStoppedState && gcode == "FAILED" && job == "ERROR" && outcome == "failed" &&
 			X1CStrongJobID(evidence[connectorapi.JobIDPath])
-		safe = safe && err == nil && evidence["sdcard"] == "true" && (idle || finished || stopped)
+		safe = safe && err == nil && evidence["sdcard"] == "true" &&
+			(idle || finished || (stopped && evidence["hms"] == ""))
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -141,6 +176,10 @@ func (e *x1cDispatchEngine) observe(frame []byte, patches []connectorapi.StatePa
 			if e.evidence[key] != value {
 				safe = false
 			}
+		}
+		// A proven notice stands only beside a numeric zero print_error.
+		if raw := fields["print_error"]; e.evidence["hms"] != "" && raw != nil && string(raw) != "0" {
+			safe = false
 		}
 		if !safe || fields["ams"] != nil || fields["vt_tray"] != nil {
 			e.safe = false
@@ -162,6 +201,7 @@ func (p *x1cDispatchPending) settle(failed bool) {
 // IDLE and preparation can precede the actual run. A delta never proves success. Reject a contrary job,
 // missing card, fault, or a regression after matching progress even when the acknowledgement arrives later.
 func (p *x1cDispatchPending) report(f dispatchReportFields, evidence map[string]string, full bool) {
+	f = p.judged(f, full)
 	if f == nil || !f.clean(full) || ((full || f["sdcard"] != nil) && evidence["sdcard"] != "true") {
 		p.settle(true)
 		return
@@ -220,7 +260,8 @@ func (e *x1cDispatchEngine) reply(frame []byte, at time.Time) {
 		return
 	}
 	reason := x1cRaw(f["reason"])
-	p.ack = strings.EqualFold(x1cRaw(f["result"]), "success") && f.clean(false) &&
+	alerts := p.judged(f, false)
+	p.ack = strings.EqualFold(x1cRaw(f["result"]), "success") && alerts != nil && alerts.clean(false) &&
 		(reason == "" || strings.EqualFold(reason, "success") || reason == "0")
 	p.settle(!p.ack)
 }
@@ -246,6 +287,7 @@ func (e *x1cDispatchEngine) publish(ctx context.Context, s *Session, generation 
 	}
 	p.started, p.previousJob = time.Now(), e.evidence[connectorapi.JobIDPath]
 	p.previousStopped = e.evidence["/state"] == x1cStoppedState
+	p.lensNotice = e.evidence["hms"] != ""
 	e.pending = p
 	token := s.client.Publish("device/"+s.serial+"/request", 0, false, frame)
 	e.mu.Unlock()

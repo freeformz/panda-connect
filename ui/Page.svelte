@@ -1,9 +1,10 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { cameraEnabled, cameraSupport, playCamera } from './camera.js';
   import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
   import { controlAlert, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
+  import { alertKey, currentDevices, dispatchAlert, hmsReport, revokesReceipt, watchDevice } from './dispatch.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -62,16 +63,66 @@
   let dispatchBusy = $state(false);
   const canChooseUpload = $derived(uploadInspection?.writable && printer && !uploading && !controlBusy && !dispatchBusy
     && !refreshing && !controlAction && uploadStatus !== 'uploadConfirm');
-  // The host's fleet can revoke a stale view (e.g. a pause after job acceptance), never authorize a command.
-  const fleetAlert = $derived.by(() => {
+  // The latest fresh read of a device, and the fleet row it was read against.
+  let seen = $state.raw(null);
+  let reads = 0;
+  let root;
+  // Whether the alert behind the controls status was the lone lens notice.
+  let controlsLens = $state(false);
+
+  function fleetRow() {
     const live = printer && host.fleet?.device?.(printer.id);
-    return live?.connected && live.id === printer.id && live.state ? controlAlert(live.state) : null;
+    return live?.connected && live.id === printer.id && live.state ? live : null;
+  }
+
+  // Taken before a read starts, so a fleet change during the read still applies.
+  function mark() {
+    return untrack(() => ({ order: ++reads, fleetKey: alertKey(fleetRow()) }));
+  }
+
+  function observe(device, { order, fleetKey }) {
+    const last = untrack(() => seen);
+    if (device?.connected === true && device.state && !(last?.order > order)) seen = { device, order, fleetKey };
+  }
+
+  // The host's fleet and fresh reads can revoke a stale view, never authorize a command.
+  const current = $derived.by(() => currentDevices(seen?.device.id === printer?.id ? seen : null, fleetRow()));
+  const fleetAlert = $derived(current.map((device) => controlAlert(device.state)).find(Boolean) ?? null);
+  const dispatchBlocked = $derived(current.some((device) => !!dispatchAlert(device)));
+  const revokeReceipt = $derived(current.some((device) => revokesReceipt(device, device !== seen?.device)));
+  const hmsReports = $derived(current.map(hmsReport));
+
+  $effect(() => {
+    const device = printer;
+    if (!device) return;
+    return untrack(() => watchDevice(host, device, {
+      visible: () => !document.hidden && (root?.checkVisibility?.() ?? true), before: mark, onDevice: observe,
+    }));
+  });
+  // Anything beyond the lone lens notice lists every reported code, the lens included.
+  const hmsBlocking = $derived(hmsReports.some((report) => !report.lensOnly
+    && (report.issues.length || report.unreadable)));
+  const hmsIssues = $derived(hmsBlocking
+    ? [...new Map(hmsReports.flatMap((report) => report.issues).map((issue) => [issue.code, issue])).values()] : []);
+  const hmsUnreadable = $derived(hmsReports.some((report) => report.unreadable));
+  const hmsLensNotice = $derived(!hmsBlocking && hmsReports.some((report) => report.lensOnly));
+  const hmsLensRestricted = $derived(hmsLensNotice && hmsReports.some((report) => report.restricted));
+  // The lone lens notice has its own warning instead of the generic alert.
+  const shownFleetAlert = $derived(current.filter((device) => !hmsReport(device).lensOnly)
+    .map((device) => controlAlert(device.state)).find(Boolean) ?? null);
+  const shownControlsStatus = $derived.by(() => {
+    if (controlsStatus === 'loadingControls') return '';
+    if (controlsStatus === 'controlsUncertain') return controlsStatus;
+    if (shownFleetAlert || controlsStatus === 'controlsAlert' && controlsLens) return '';
+    // Never claim there is no active alert while the fleet reports one.
+    return fleetAlert && controlsStatus === 'controlsStopped' ? '' : controlsStatus;
   });
   const controlsReady = $derived(!fleetAlert && controlsSnapshot?.phase === 'ready');
   $effect(() => {
     if (fleetAlert && !controlBusy && controlsSnapshot?.phase === 'ready') {
       controlsSnapshot = null;
       controlsStatus = fleetAlert;
+      controlsLens = !shownFleetAlert;
       cancelControl();
     }
   });
@@ -295,6 +346,7 @@
     controlAction = '';
     controlStopConfirmation = '';
     controlBusy = false;
+    controlsLens = false;
   }
 
   async function loadControls(device) {
@@ -305,10 +357,13 @@
     const { signal } = controlRequest;
     controlsStatus = 'loadingControls';
     try {
+      const before = mark();
       const snapshot = await readControls(host, device, signal);
       if (signal.aborted || controlGeneration !== generation || controlRequest?.signal !== signal) return;
       controlRequest = undefined;
       controlsSnapshot = snapshot;
+      observe(snapshot.device, before);
+      controlsLens = hmsReport(snapshot.device).lensOnly;
       controlsStatus = snapshot.alert ?? (snapshot.phase === 'idle' ? 'controlsIdle'
         : snapshot.phase === 'stopped' ? 'controlsStopped'
         : snapshot.phase === 'ready' ? ''
@@ -345,10 +400,13 @@
     const { signal } = controlActionRequest;
     try {
       // The confirmation is tied to this snapshot, but the command always uses one fresh GET immediately before it.
+      const before = mark();
       const fresh = await readControls(host, printer, signal);
+      if (!signal.aborted) observe(fresh.device, before);
       if (fresh.alert || fleetAlert) {
         controlsSnapshot = null;
         controlsStatus = fresh.alert ?? fleetAlert;
+        controlsLens = fresh.alert ? hmsReport(fresh.device).lensOnly : !shownFleetAlert;
         controlAction = '';
         controlStopConfirmation = '';
         return;
@@ -480,7 +538,7 @@
   });
 </script>
 
-<div class="browser">
+<div class="browser" bind:this={root}>
   <header>
     <div class="title">
       <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -511,7 +569,30 @@
     </div>
   </header>
 
-  {#if fleetAlert || controlsReady || (controlsStatus && controlsStatus !== 'loadingControls')}
+  {#if hmsLensNotice}
+    <section class="panel hms lens" data-hms-lens role="status">
+      <h2>{t('hmsLensTitle')}</h2>
+      <p><code>{hmsReports.find((report) => report.lensOnly).issues[0].code}</code> {t('hmsLens')}</p>
+      {#if hmsLensRestricted}
+        <p>{t('hmsLensControls')}</p>
+      {/if}
+    </section>
+  {:else if hmsBlocking}
+    <section class="panel hms blocking" data-hms-blocking role="alert">
+      <h2>{t('hmsTitle')}</h2>
+      <p>{t('hmsGuidance')}</p>
+      <ul>
+        {#each hmsIssues as issue (issue.code)}
+          <li><code>{issue.code}</code> {t(issue.advice)}</li>
+        {/each}
+        {#if hmsUnreadable}
+          <li>{t('hmsUnreadable')}</li>
+        {/if}
+      </ul>
+    </section>
+  {/if}
+
+  {#if shownFleetAlert || controlsReady || shownControlsStatus}
     <section class="panel controls-panel" aria-label={t('printControlsTitle')}>
       <div class="bar">
         <div>
@@ -532,11 +613,11 @@
           </div>
         {/if}
       </div>
-      {#if fleetAlert}
-        <p class="control-status" role="alert">{t(fleetAlert)}</p>
+      {#if shownFleetAlert}
+        <p class="control-status" role="alert">{t(shownFleetAlert)}</p>
       {/if}
-      {#if controlsStatus && controlsStatus !== 'loadingControls' && (!fleetAlert || controlsStatus === 'controlsUncertain')}
-        <p class="control-status" role="status">{t(controlsStatus)}</p>
+      {#if shownControlsStatus}
+        <p class="control-status" role="status">{t(shownControlsStatus)}</p>
       {/if}
       {#if controlAction && controlsActionReady}
         <div class="control-confirm" role="dialog" aria-label={t('controlConfirmTitle')}>
@@ -559,7 +640,7 @@
   {/if}
 
   {#if printer && selected && !uploading && !controlBusy && !controlAction && !refreshing}
-    <Dispatch {host} {printer} file={selected} blocked={!!fleetAlert || !!controlsSnapshot?.alert}
+    <Dispatch {host} {printer} file={selected} blocked={dispatchBlocked} {revokeReceipt}
       onLock={(locked) => (dispatchBusy = locked)} onStarted={() => loadControls(printer)} />
   {/if}
 
@@ -775,6 +856,12 @@
     box-shadow: inset .2rem 0 var(--control-on, #4e81f8); font-weight: 600; }
   .list label.current span { color: inherit; }
   .controls-panel { margin-bottom: 1rem; padding: .8rem 1rem; }
+  .hms { margin-bottom: 1rem; padding: .8rem 1rem; }
+  .hms.lens { border-inline-start: .3rem solid var(--warning, #c80); }
+  .hms.blocking { border-inline-start: .3rem solid var(--destructive, #c33); }
+  .hms p { margin-top: .25rem; font-size: .875rem; }
+  .hms ul { margin: .4rem 0 0; padding-inline-start: 1.2rem; font-size: .875rem; }
+  .hms code { font-weight: 600; white-space: nowrap; }
   .controls-panel p { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .control-actions, .control-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
   .control-actions .danger { border-color: var(--destructive, #c33); }
@@ -828,7 +915,7 @@
     .filters input { flex-basis: 9rem; font-size: 1rem; }
     .filters select { flex: 1 1 auto; }
     .tools, .detail, .list label { padding: .75rem; }
-    .camera, .controls-panel { padding: .5rem .75rem; }
+    .camera, .controls-panel, .hms { padding: .5rem .75rem; }
     .upload { padding: .75rem; }
     .upload-head { align-items: stretch; }
     .dropzone { width: 100%; }

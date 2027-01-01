@@ -2,7 +2,8 @@
   import { onMount, untrack } from 'svelte';
   import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
 
-  let { host, printer, file, blocked = false, onLock = () => {}, onStarted = () => {} } = $props();
+  let { host, printer, file, blocked = false, revokeReceipt = true, onLock = () => {}, onStarted = () => {} }
+    = $props();
   const t = (key, params) => host.t(key, params);
   const defaultOptions = () => ({ timelapse: false, bed_leveling: true, flow_calibration: false });
   let snapshot = $state.raw(null);
@@ -16,6 +17,8 @@
   let expiryTimer;
   let generation = 0;
   let request;
+  // Set by any block since the review began, so one that clears mid-request cannot revive it.
+  let revoked = false;
 
   const eligible = $derived(!blocked && snapshot?.eligible === true);
   const ready = $derived(!blocked && review && !reviewExpired && clearBed
@@ -95,6 +98,7 @@
     request = new AbortController();
     const { signal } = request;
     busy = true;
+    revoked = false;
     onLock(true);
     status = 'dispatchReviewing';
     try {
@@ -102,6 +106,7 @@
       if (!fresh.eligible) throw Object.assign(new Error(), { code: 'dispatchUnsafe' });
       const result = await reviewDispatch(host, currentPrinter, currentFile, fresh, signal);
       if (signal.aborted || current !== generation) return;
+      if (revoked || blocked) throw Object.assign(new Error(), { code: 'dispatchUnsafe' });
       snapshot = fresh;
       review = result;
       reviewExpired = false;
@@ -186,7 +191,8 @@
 
   // A fault can arrive after review or after the initial job receipt. Clearing it must not revive either view.
   $effect(() => {
-    if (blocked && !busy && (review || status === 'dispatchStarted')) {
+    if (blocked) revoked = true;
+    if (blocked && !busy && (review || revokeReceipt && status === 'dispatchStarted')) {
       snapshot = null;
       untrack(cancel);
     }

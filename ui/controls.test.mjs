@@ -266,3 +266,18 @@ test('a stopped printer keeps the disabled, alert and cancellation gates', async
   api = stoppedSetup(canceled);
   assert.equal((await readControls(api.host, printer, api.signal)).alert, 'controlsJobCanceled');
 });
+
+test('the lens notice still blocks every control of an active job', async () => {
+  for (const [state, gcode] of [['PRINTING', 'RUNNING'], ['PAUSED', 'PAUSE']]) {
+    const api = setup({ device: { firmware: '01.12.01.00', state: { ...baseState, '/state': state,
+      '/bambu/gcode_state': gcode, '/bambu/hms': [{ attr: 201326848, code: 65540 }] } } });
+    const snapshot = await readControls(api.host, printer, api.signal);
+    assert.equal(snapshot.phase, 'alert');
+    assert.equal(snapshot.available, undefined);
+    for (const action of ['pause', 'resume', 'stop']) {
+      await rejects(sendControl(api.host, { ...snapshot, phase: 'ready', alert: undefined,
+        available: { [action]: true } }, action, api.signal), 'controlsUnavailable');
+    }
+    assert.equal(api.calls.some(([method]) => method === 'sendDeviceCommand'), false);
+  }
+});

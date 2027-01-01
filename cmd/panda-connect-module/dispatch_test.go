@@ -408,3 +408,96 @@ func TestDispatchFragmentRequiresOptions(t *testing.T) {
 		}
 	}
 }
+
+const dispatchTestLensNotice = `[{"attr":201326848,"code":65540}]`
+
+// lensNoticeTestDevice is an otherwise safe device showing only the lens notice.
+func lensNoticeTestDevice(state, gcode string) deviceapi.Device {
+	device := dispatchTestDevice()
+	device.State["/state"] = json.RawMessage(`"` + state + `"`)
+	device.State["/bambu/gcode_state"] = json.RawMessage(`"` + gcode + `"`)
+	device.State["/bambu/hms"] = json.RawMessage(dispatchTestLensNotice)
+	if state == "FINISHED" {
+		device.State["/job/id"] = json.RawMessage(`"task:4004"`)
+		device.State["/job/state"] = json.RawMessage(`"FINISHED"`)
+		device.State["/job/outcome"] = json.RawMessage(`"finished"`)
+	}
+	return device
+}
+
+func TestDispatchHostLensNotice(t *testing.T) {
+	for state, gcode := range map[string]string{"IDLE": "IDLE", "FINISHED": "FINISH"} {
+		if device := lensNoticeTestDevice(state, gcode); !dispatchDeviceSafe(device, device.ID) {
+			t.Fatalf("%s refused the lens notice", state)
+		}
+		for path, values := range map[string][]string{
+			"/bambu/print_error": {"", `null`, `""`, `"0"`, `0.0`, `1`, `50348044`, `false`},
+			"/bambu/gcode_state": {"", `null`, `""`, `"FAILED"`, `"RUNNING"`, `"PAUSE"`, `"PREPARE"`},
+			"/bambu/hms": {
+				`[{"attr":201326848,"code":65540},{"attr":201326848,"code":65540}]`,
+				`[{"attr":201326848,"code":65540},{"attr":117534720,"code":131074}]`,
+				`[{"attr":201326848,"code":65540,"level":1}]`, `[{"attr":201326848,"code":65540,"code":65540}]`,
+				`[{"attr":201326848,"code":"65540"}]`, `[{"attr":201326848,"code":65540.0}]`,
+				`[{"attr":117534720,"code":131074}]`,
+			},
+			"/state": {`"ERROR"`, `"STOPPED"`, `"PRINTING"`, `"PAUSED"`, `"BUSY"`},
+		} {
+			for _, value := range values {
+				device := lensNoticeTestDevice(state, gcode)
+				if value == "" {
+					delete(device.State, path)
+				} else {
+					device.State[path] = json.RawMessage(value)
+				}
+				if dispatchDeviceSafe(device, device.ID) {
+					t.Errorf("%s accepted %s=%q", state, path, value)
+				}
+			}
+		}
+		for name, mutate := range map[string]func(*deviceapi.Device){
+			"firmware": func(d *deviceapi.Device) { d.Firmware = "01.12.02.00" },
+			"model":    func(d *deviceapi.Device) { d.Model = "X1E" },
+			"issue":    func(d *deviceapi.Device) { d.Issues = []deviceapi.Issue{{Reason: "jam", Severity: "error"}} },
+			"dialog":   func(d *deviceapi.Device) { d.Dialog = &deviceapi.Dialog{} },
+		} {
+			device := lensNoticeTestDevice(state, gcode)
+			mutate(&device)
+			if dispatchDeviceSafe(device, device.ID) {
+				t.Errorf("%s accepted another %s", state, name)
+			}
+		}
+	}
+	stopped := stoppedTestDevice()
+	stopped.State["/bambu/hms"] = json.RawMessage(dispatchTestLensNotice)
+	if dispatchDeviceSafe(stopped, stopped.ID) {
+		t.Error("STOPPED accepted the lens notice")
+	}
+}
+
+func TestDispatchLensNoticeReviewAndStart(t *testing.T) {
+	const base = "/dispatch/123e4567-e89b-42d3-a456-426614174000/"
+	confirmed := deviceapi.Jobs{Current: &deviceapi.Job{ID: "host-job-7", DeviceJobID: "printer-job-7", State: "PRINTING"}}
+	devices := &dispatchTestDevices{device: lensNoticeTestDevice("IDLE", "IDLE"), jobs: []deviceapi.Jobs{{}, {}, confirmed}}
+	dispatcher := &dispatchTestDispatcher{}
+	handler := dispatchRoutes(devices, dispatchTestAccess{allowed: true}, func() x1cdispatch.Dispatcher { return dispatcher })
+	post := func(action, body string) int {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, dispatchTestRequest(t, http.MethodPost, base+action, body))
+		return recorder.Code
+	}
+	if code := post("start", `{"token":"0123456789abcdef0123456789abcdef","sha256":"`+strings.Repeat("0123456789abcdef", 4)+
+		`","plate":1,"selections":[{"id":1,"source":"external"}],`+
+		`"options":{"timelapse":false,"bed_leveling":true,"flow_calibration":false},"confirm":"start"}`); code != http.StatusOK {
+		t.Fatalf("start status = %d", code)
+	}
+	// A real fault beside the notice ends the request's own authority.
+	devices.jobs = []deviceapi.Jobs{{}, {}, {}}
+	if code := post("review", `{"path":"/sdcard/a.gcode.3mf"}`); code != http.StatusOK || !dispatcher.target.Recheck(t.Context()) {
+		t.Fatalf("review status = %d", code)
+	}
+	devices.device.State["/bambu/print_error"] = json.RawMessage(`50348044`)
+	devices.jobs = []deviceapi.Jobs{{}}
+	if dispatcher.target.Recheck(t.Context()) {
+		t.Fatal("recheck ignored a fault")
+	}
+}

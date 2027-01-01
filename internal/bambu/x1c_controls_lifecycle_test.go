@@ -61,6 +61,7 @@ func TestX1CControlDeltaRevokesTokenOnContradictionOrAlert(t *testing.T) {
 	}{
 		{"contradiction", `{"print":{"command":"push_status","msg":1,"gcode_state":"PAUSE"}}`},
 		{"alert", `{"print":{"command":"push_status","msg":1,"print_error":123}}`},
+		{"lens notice", `{"print":{"command":"push_status","msg":1,"hms":` + lensNotice + `}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, wire := x1cControlWire(t, true)

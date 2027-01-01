@@ -295,6 +295,7 @@ func TestX1CWireStopEvidenceSafety(t *testing.T) {
 			{name: "err", extra: map[string]any{"err": 1}, ack: true},
 			{name: "HMS alert", extra: map[string]any{"hms": []any{map[string]any{"code": 1}}}, ack: true},
 			{name: "HMS unknown", extra: map[string]any{"hms": nil}, ack: true},
+			{name: "lens notice", extra: map[string]any{"hms": json.RawMessage(lensNotice)}, ack: true},
 			{name: "string", extra: map[string]any{"print_error": "50348044"}, ack: true},
 			{name: "err_code", extra: map[string]any{"err_code": 1}, ack: true},
 			{name: "errno", extra: map[string]any{"errno": 1}, ack: true},

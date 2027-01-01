@@ -324,11 +324,19 @@ func dispatchDeviceSafe(device deviceapi.Device, id string) bool {
 	if state == "STOPPED" {
 		jobSafe = dispatchStoppedSafe
 	}
-	if !jobSafe(device.State) || !dispatchEmptyState(device.State["/bambu/print_error"]) ||
-		!dispatchHMSClear(device.State["/bambu/hms"]) {
-		return false
+	return jobSafe(device.State) && dispatchAlertsSafe(device.State, state)
+}
+
+// dispatchAlertsSafe requires no print error and no HMS entry. The one exception is the lens notice on its own, for an
+// IDLE or FINISHED device whose printer state agrees and whose print_error is explicitly 0. dispatchDeviceSafe has
+// already required the verified firmware, and dispatchStoppedSafe still requires an empty list when STOPPED.
+func dispatchAlertsSafe(state map[string]json.RawMessage, deviceState string) bool {
+	printError, hms := state["/bambu/print_error"], state["/bambu/hms"]
+	if !x1cdispatch.LensNoticeOnly(hms) {
+		return dispatchEmptyState(printError) && dispatchHMSClear(hms)
 	}
-	return true
+	gcode, ok := map[string]string{"IDLE": "IDLE", "FINISHED": "FINISH"}[deviceState]
+	return ok && dispatchStateText(state["/bambu/gcode_state"], gcode) && string(bytes.TrimSpace(printError)) == "0"
 }
 
 func dispatchHMSClear(raw json.RawMessage) bool {

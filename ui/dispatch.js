@@ -21,6 +21,18 @@ const maxJSON = 128 << 10;
 const deadlineMS = 15_000;
 const postDeadlineMS = 95_000;
 const states = new Set(['IDLE', 'FINISHED', 'STOPPED']);
+// Raw HMS attr/code of the toolhead camera lens maintenance notice, 0C00-0100-0001-0004.
+const lensAttr = 201326848;
+const lensCode = 65540;
+const hmsAdvice = new Map([
+  ['0300-0900-0002-0003', 'hmsExtrusion'],
+  ['0701-7000-0002-0002', 'hmsAmsB1'],
+  ['0C00-0100-0001-0004', 'hmsLens'],
+  ['0C00-0100-0002-0008', 'hmsCameraImage'],
+  ['0C00-0300-0003-0008', 'hmsSpaghetti'],
+  ['0C00-0300-0003-001B', 'hmsSpaghetti'],
+  ['12FF-8000-0002-0001', 'hmsSpool'],
+]);
 const usedSources = new Set(['A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'B4', 'external']);
 
 export class DispatchError extends Error {
@@ -73,6 +85,110 @@ async function call(stop, work) {
   }
 }
 
+/** True only when an X1C on the verified firmware reports the lens notice and nothing else. */
+function lensOnly(device) {
+  const state = device?.state;
+  const hms = state?.['/bambu/hms'];
+  if (device?.vendor !== 'Bambu Lab' || device.model !== 'X1 Carbon' || device.firmware !== '01.12.01.00'
+      || state?.['/bambu/print_error'] !== 0 || !Array.isArray(hms) || hms.length !== 1) return false;
+  const [issue] = hms;
+  return !!issue && typeof issue === 'object' && !Array.isArray(issue) && Object.keys(issue).length === 2
+    && Object.hasOwn(issue, 'attr') && Object.hasOwn(issue, 'code')
+    && issue.attr === lensAttr && issue.code === lensCode;
+}
+
+function atRest(state) {
+  return state?.['/state'] === 'IDLE' && state['/bambu/gcode_state'] === 'IDLE'
+    || state?.['/state'] === 'FINISHED' && state['/bambu/gcode_state'] === 'FINISH';
+}
+
+/**
+ * The alert that blocks print review and start. Only an idle or finished X1C may tolerate the lone lens notice;
+ * controlAlert() stays strict for the controls of an active job.
+ */
+export function dispatchAlert(device) {
+  return lensOnly(device) && atRest(device.state) ? null : controlAlert(device?.state);
+}
+
+/**
+ * Keep a confirmed receipt visible while its job prepares or runs with the lens notice; this enables no action. The
+ * stock fleet can advance /state without gcode_state, so on a fleet row alone gcode_state may still read as at rest.
+ */
+export function revokesReceipt(device, fleetRow = false) {
+  if (!dispatchAlert(device)) return false;
+  if (!lensOnly(device)) return true;
+  const state = device.state;
+  const running = { BUSY: 'PREPARE', PRINTING: 'RUNNING' }[state['/state']];
+  const gcode = state['/bambu/gcode_state'];
+  return !running || !(gcode === running || fleetRow && (gcode === 'IDLE' || gcode === 'FINISH'));
+}
+
+const uint32 = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+const hexGroups = value => value.toString(16).toUpperCase().padStart(8, '0').replace(/^(.{4})/, '$1-');
+
+/** What to show of a device's HMS list: formatted numeric codes only, never other text from the printer. */
+export function hmsReport(device) {
+  const hms = device?.state?.['/bambu/hms'] ?? [];
+  const codes = new Set();
+  let unreadable = false;
+  for (const issue of Array.isArray(hms) ? hms : [hms]) {
+    if (uint32(issue?.attr) && uint32(issue?.code)) codes.add(`${hexGroups(issue.attr)}-${hexGroups(issue.code)}`);
+    else unreadable = true;
+  }
+  const lens = lensOnly(device);
+  return {
+    issues: Array.from(codes, code => ({ code, advice: hmsAdvice.get(code) ?? 'hmsUnknown' })),
+    unreadable,
+    lensOnly: lens,
+    restricted: lens && !atRest(device.state),
+  };
+}
+
+/** The alert-relevant part of a device, to tell whether the host's fleet has changed since a fresh read. */
+export function alertKey(device) {
+  const state = device?.state;
+  return JSON.stringify(state ? [state['/state'], state['/bambu/gcode_state'], state['/bambu/print_error'],
+    state['/bambu/hms']] : null);
+}
+
+/**
+ * The devices that decide what is blocked. A fresh read supersedes a fleet row that has not changed since that read
+ * began, since the stock fleet does not deliver HMS-only changes. A changed fleet row applies at once, beside it.
+ */
+export function currentDevices(fresh, fleet) {
+  if (!fresh) return fleet ? [fleet] : [];
+  return fleet && alertKey(fleet) !== fresh.fleetKey ? [fresh.device, fleet] : [fresh.device];
+}
+
+/** Re-read one device while visible: a single bounded GET at a time, until the returned stop function is called. */
+export function watchDevice(host, printer, { visible, before, onDevice, interval = 4000 }) {
+  const stopped = new AbortController();
+  let timer;
+  async function tick() {
+    if (!host.signal.aborted && visible()) {
+      const op = operation(host, stopped.signal, interval);
+      try {
+        const mark = before();
+        const device = await call(op.stop, () => host.client.getDevice(
+          { path: { device_id: printer.id }, header: { 'Cache-Control': 'no-cache, no-store' } }, op.stop));
+        if (!op.stop.aborted && validIdentity(host, device, printer) && device.connected === true && device.state) {
+          onDevice(device, mark);
+        }
+      } catch {
+        // No new evidence: keep the last view. Review, start and controls still do their own fresh reads.
+      } finally {
+        op.done();
+      }
+    }
+    if (!stopped.signal.aborted && !host.signal.aborted) timer = setTimeout(tick, interval);
+  }
+  tick();
+  return () => {
+    stopped.abort();
+    clearTimeout(timer);
+  };
+}
+
 function validIdentity(host, device, printer) {
   return device?.id === printer?.id && uuid.test(device.id) && device.kind === 'printer'
     && device.vendor === 'Bambu Lab' && device.model === 'X1 Carbon' && typeof device.driver === 'string'
@@ -104,7 +220,7 @@ function eligible(host, device, jobs, printer) {
   const state = device?.state;
   return validIdentity(host, device, printer) && validIssues(device) && device.connected === true
     && device.firmware === '01.12.01.00' && Array.isArray(device.actions) && device.actions.includes('operate')
-    && state && typeof state === 'object' && !controlAlert(state)
+    && state && typeof state === 'object' && !dispatchAlert(device)
     && state['/bambu/dispatch_enabled'] === true && states.has(state['/state'])
     && cleanJob(device, jobs, state);
 }

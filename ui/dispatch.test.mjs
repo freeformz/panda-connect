@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { readDispatchSnapshot, reviewDispatch, startDispatch } from './dispatch.js';
+import { controlAlert } from './controls.js';
+import {
+  alertKey, currentDevices, dispatchAlert, hmsReport, readDispatchSnapshot, reviewDispatch, revokesReceipt,
+  startDispatch, watchDevice } from './dispatch.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
@@ -259,4 +263,203 @@ test('a stopped job replaced between review and start blocks the options POST', 
   assert.notEqual(before.jobs.last.id, jobs.last.id);
   await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before), 'dispatchUnsafe');
   assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+});
+
+const lens = { attr: 201326848, code: 65540 };
+const idleLens = { ...device.state, '/bambu/gcode_state': 'IDLE', '/bambu/print_error': 0, '/bambu/hms': [lens] };
+const finishedLens = { ...idleLens, '/state': 'FINISHED', '/bambu/gcode_state': 'FINISH', '/job/id': 'old',
+  '/job/state': 'FINISHED', '/job/outcome': 'finished' };
+
+test('an idle or finished X1C may review and start with only the lens notice', async () => {
+  for (const state of [idleLens, finishedLens]) {
+    const posts = [response(review), response({ job_id: 'new-job' })];
+    const api = setup({ deviceValue: { ...device, state }, posts });
+    let started = false;
+    api.host.client.getDeviceJobs = async () => ({
+      current: started ? { device_id: id, device_job_id: 'new-job', state: 'PRINTING' } : null,
+    });
+    const before = await readDispatchSnapshot(api.host, printer);
+    assert.equal(before.eligible, true);
+    // The dispatch tolerance does not loosen the strict control gate.
+    assert.equal(controlAlert(state), 'controlsAlert');
+    const checked = await reviewDispatch(api.host, printer, file, before);
+    const call = api.host.client.transport.call;
+    api.host.client.transport.call = async (...args) => {
+      started = true;
+      return call(...args);
+    };
+    await startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before);
+    assert.equal(api.calls.filter(item => item.method === 'post').length, 2);
+  }
+});
+
+test('the lens exception rejects every other state, firmware, model, error and HMS shape', async () => {
+  const other = { attr: 50337024, code: 131075 };
+  const changes = [
+    ...[idleLens, finishedLens].flatMap(state => [
+      ...[[lens, lens], [lens, other], [lens, null], [other], [{ ...lens, extra: 1 }], [{ attr: lens.attr }],
+        [{ attr: String(lens.attr), code: lens.code }], [{ attr: lens.attr, code: String(lens.code) }],
+        [{ attr: lens.attr, code: lens.code + 1 }], [[lens.attr, lens.code]], [lens.code], lens, '[]']
+        .map(hms => ({ state: { ...state, '/bambu/hms': hms } })),
+      ...[undefined, null, '0', 1, 0x0300400c].map(error => ({ state: { ...state, '/bambu/print_error': error } })),
+      ...[undefined, null, 'FAILED', 'RUNNING', 'PAUSE', 'PREPARE']
+        .map(gcode => ({ state: { ...state, '/bambu/gcode_state': gcode } })),
+      { state, firmware: '01.12.01.01' }, { state, model: 'P1S' }, { state, vendor: 'Other' },
+    ]),
+    { state: { ...idleLens, '/bambu/gcode_state': 'FINISH' } },
+    { state: { ...finishedLens, '/bambu/gcode_state': 'IDLE' } },
+    ...['STOPPED', 'ERROR', 'PRINTING', 'PAUSED', 'BUSY'].map(value => ({ state: { ...idleLens, '/state': value } })),
+  ];
+  for (const change of changes) {
+    const deviceValue = { ...device, ...change };
+    assert.notEqual(dispatchAlert(deviceValue), null, JSON.stringify(change));
+    if (deviceValue.model !== 'X1 Carbon' || deviceValue.vendor !== 'Bambu Lab') continue;
+    const api = setup({ deviceValue });
+    const snapshot = await readDispatchSnapshot(api.host, printer);
+    assert.equal(snapshot.eligible, false, JSON.stringify(change));
+    await rejects(reviewDispatch(api.host, printer, file, snapshot), 'dispatchUnsafe');
+  }
+  const stopped = stoppedDevice();
+  stopped.state['/bambu/hms'] = [lens];
+  const api = setup({ deviceValue: stopped, jobs: stoppedJobs() });
+  assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, false);
+});
+
+test('the lens exception keeps every other gate and never revives a review that gained another issue', async () => {
+  const deviceValue = { ...device, state: idleLens };
+  for (const change of [
+    { actions: ['observe'] }, { connected: false }, { issues: [{ reason: 'other', severity: 'info' }] },
+    { state: { ...idleLens, '/bambu/dispatch_enabled': false } }, { state: { ...idleLens, '/job/id': 'task:1' } },
+  ]) {
+    const api = setup({ deviceValue: { ...deviceValue, ...change } });
+    assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, false, JSON.stringify(change));
+  }
+  const busy = setup({ deviceValue, jobs: { current: { device_id: id } } });
+  assert.equal((await readDispatchSnapshot(busy.host, printer)).eligible, false);
+  const api = setup({ deviceValue, posts: [response(review)] });
+  const before = await readDispatchSnapshot(api.host, printer);
+  const checked = await reviewDispatch(api.host, printer, file, before);
+  deviceValue.state = { ...idleLens, '/bambu/hms': [lens, { attr: 1, code: 2 }] };
+  await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before),
+    'dispatchUnsafe');
+  assert.equal(api.calls.filter(call => call.method === 'post').length, 1);
+});
+
+test('reports HMS entries only as numeric codes with local advice', async () => {
+  const entry = code => {
+    const [a, b, c, d] = code.split('-');
+    return { attr: Number.parseInt(a + b, 16), code: Number.parseInt(c + d, 16) };
+  };
+  const known = {
+    '0300-0900-0002-0003': 'hmsExtrusion', '0C00-0300-0003-0008': 'hmsSpaghetti',
+    '0C00-0300-0003-001B': 'hmsSpaghetti', '0C00-0100-0002-0008': 'hmsCameraImage',
+    '12FF-8000-0002-0001': 'hmsSpool', '0701-7000-0002-0002': 'hmsAmsB1', '0C00-0100-0001-0004': 'hmsLens',
+    'FFFF-FFFF-0000-0001': 'hmsUnknown',
+  };
+  const report = hmsReport({ ...device, state: { ...idleLens, '/bambu/hms': Object.keys(known).map(entry) } });
+  assert.deepEqual(report.issues, Object.entries(known).map(([code, advice]) => ({ code, advice })));
+  assert.deepEqual([report.unreadable, report.lensOnly, report.restricted], [false, false, false]);
+  assert.deepEqual(hmsReport({ ...device, state: idleLens }),
+    { issues: [{ code: '0C00-0100-0001-0004', advice: 'hmsLens' }], unreadable: false, lensOnly: true,
+      restricted: false });
+  assert.equal(hmsReport({ ...device, state: { ...idleLens, '/state': 'PRINTING' } }).restricted, true);
+  for (const hms of [[{ attr: 'private text', code: 1 }], [{ attr: -1, code: 1 }], [{ attr: 2 ** 32, code: 1 }],
+    [{ attr: 1.5, code: 1 }], [null], ['private text'], 'private text', {}]) {
+    const unread = hmsReport({ ...device, state: { ...idleLens, '/bambu/hms': hms } });
+    assert.deepEqual([unread.issues, unread.unreadable, unread.lensOnly], [[], true, false], JSON.stringify(hms));
+  }
+  for (const hms of [undefined, null, []]) {
+    const none = hmsReport({ ...device, state: { ...idleLens, '/bambu/hms': hms } });
+    assert.deepEqual([none.issues, none.unreadable, none.lensOnly], [[], false, false]);
+  }
+  const [en, de] = await Promise.all(['en', 'de'].map(async language =>
+    JSON.parse(await readFile(new URL(`locales/${language}.json`, import.meta.url), 'utf8'))));
+  assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+  for (const advice of [...Object.values(known), 'hmsUnreadable', 'hmsGuidance', 'hmsTitle', 'hmsLensTitle',
+    'hmsLensControls']) {
+    assert.ok(en[advice] && de[advice], advice);
+  }
+});
+
+test('the running lens notice keeps a receipt but never enables a new dispatch or control', () => {
+  const state = { ...idleLens, '/state': 'PRINTING', '/bambu/gcode_state': 'RUNNING' };
+  const running = { ...device, state };
+  assert.equal(revokesReceipt(running), false);
+  assert.equal(dispatchAlert(running), 'controlsAlert');
+  assert.equal(controlAlert(state), 'controlsAlert');
+  for (const change of [{ '/bambu/hms': [lens, lens] }, { '/bambu/print_error': 1 },
+    { '/state': 'PAUSED' }, { '/bambu/gcode_state': 'FAILED' }]) {
+    assert.equal(revokesReceipt({ ...device, state: { ...state, ...change } }), true);
+  }
+});
+
+const hmsDevice = hms => ({ ...device, state: { ...device.state, '/bambu/gcode_state': 'IDLE', '/bambu/print_error': 0,
+  '/bambu/hms': hms } });
+const notice = { attr: 201326848, code: 65540 };
+
+test('a fresh read supersedes only an unchanged fleet row', () => {
+  const lensRow = hmsDevice([notice]);
+  const mixedRow = hmsDevice([notice, { attr: 1, code: 2 }]);
+  const blocked = (fresh, fleet) => currentDevices(fresh, fleet).some(item => !!dispatchAlert(item));
+  // A stale mixed fleet row gives way to a newer lens-only read, and a cleared notice disappears.
+  assert.equal(blocked({ device: lensRow, fleetKey: alertKey(mixedRow) }, mixedRow), false);
+  assert.deepEqual(currentDevices({ device: hmsDevice([]), fleetKey: alertKey(lensRow) }, lensRow), [hmsDevice([])]);
+  // A second HMS-only issue the fleet never delivers still blocks.
+  assert.equal(blocked({ device: mixedRow, fleetKey: alertKey(lensRow) }, lensRow), true);
+  // A fleet change after the read began applies at once.
+  assert.equal(blocked({ device: lensRow, fleetKey: alertKey(lensRow) }, mixedRow), true);
+  assert.equal(blocked(null, mixedRow), true);
+});
+
+test('watches one device with bounded, non-overlapping reads only while visible', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { setImmediate: settle } = await import('node:timers/promises');
+  const api = setup();
+  const seen = [];
+  const signals = [];
+  let visible = false;
+  let hang = true;
+  api.host.client.getDevice = async (request, signal) => {
+    signals.push(signal);
+    return hang ? new Promise(() => {}) : device;
+  };
+  const stop = watchDevice(api.host, printer, { visible: () => visible, before: () => 'mark',
+    onDevice: (value, mark) => seen.push([value.id, mark]) });
+  const tick = async milliseconds => { t.mock.timers.tick(milliseconds); await settle(); };
+  await tick(20_000);
+  assert.equal(signals.length, 0);
+  visible = true;
+  await tick(4000);
+  await tick(3999);
+  assert.equal(signals.length, 1);
+  await tick(1);
+  assert.equal(signals[0].aborted, true);
+  hang = false;
+  await tick(4000);
+  assert.deepEqual(seen, [[id, 'mark']]);
+  hang = true;
+  await tick(4000);
+  stop();
+  assert.equal(signals.at(-1).aborted, true);
+  await tick(20_000);
+  assert.equal(signals.length, 3);
+  assert.equal(api.calls.length, 0);
+});
+
+test('a lagging fleet gcode_state keeps the receipt for a preparing or running lens-only job, and nothing else', () => {
+  const row = (state, gcode, hms = [notice]) =>
+    ({ ...device, state: { ...hmsDevice(hms).state, '/state': state, '/bambu/gcode_state': gcode } });
+  for (const state of ['BUSY', 'PRINTING']) {
+    for (const gcode of ['IDLE', 'FINISH']) {
+      assert.equal(revokesReceipt(row(state, gcode), true), false);
+      // A fresh read gets no such allowance, and the row still blocks review and start.
+      assert.equal(revokesReceipt(row(state, gcode)), true);
+      assert.equal(dispatchAlert(row(state, gcode)), 'controlsAlert');
+    }
+    assert.equal(revokesReceipt(row(state, 'FAILED'), true), true);
+    assert.equal(revokesReceipt(row(state, 'IDLE', [notice, { attr: 1, code: 2 }]), true), true);
+  }
+  assert.equal(revokesReceipt(row('BUSY', 'PREPARE')), false);
+  assert.equal(revokesReceipt(row('PRINTING', 'RUNNING')), false);
+  for (const state of ['PAUSED', 'ERROR', 'STOPPED']) assert.equal(revokesReceipt(row(state, 'IDLE'), true), true);
 });

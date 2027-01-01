@@ -33,10 +33,9 @@ const camera = await readFile(source('camera.js'));
 const controls = await readFile(source('controls.js'));
 const dispatch = versionImport(await readFile(source('dispatch.js'), 'utf8'), 'controls.js', controls);
 const dispatchView = versionImport(dispatchViewSource, 'dispatch.js', dispatch);
-const page = versionImport(
-  versionImport(versionImport(versionImport(versionImport(pageSource, 'reader.js', reader), 'upload.js', upload), 'camera.js', camera),
-    'controls.js', controls),
-  'dispatch-view.js', dispatchView);
+const pageImports = [['reader.js', reader], ['upload.js', upload], ['camera.js', camera], ['controls.js', controls],
+  ['dispatch.js', dispatch], ['dispatch-view.js', dispatchView]];
+const page = pageImports.reduce((code, [file, contents]) => versionImport(code, file, contents), pageSource);
 const cameraView = versionImport(cameraViewSource, 'camera.js', camera);
 const index = versionImport(versionImport(await readFile(source('index.js'), 'utf8'), 'page.js', page),
   'camera-view.js', cameraView);

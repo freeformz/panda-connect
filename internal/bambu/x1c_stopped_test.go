@@ -81,6 +81,7 @@ func TestX1CStoppedNeedsExplicitCleanFullReport(t *testing.T) {
 		"other alert":                    {map[string]any{"print_error": 134184978}, "ERROR"},
 		"string print_error":             {map[string]any{"print_error": "0"}, "ERROR"},
 		"hms alert":                      {map[string]any{"hms": []any{map[string]any{"code": 1}}}, "ERROR"},
+		"lens notice":                    {map[string]any{"hms": json.RawMessage(lensNotice)}, "ERROR"},
 		"null err_code":                  {map[string]any{"err_code": nil}, "ERROR"},
 		"err_code":                       {map[string]any{"err_code": 1}, "ERROR"},
 		"errno":                          {map[string]any{"errno": 1}, "ERROR"},

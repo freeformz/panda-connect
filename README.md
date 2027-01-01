@@ -463,6 +463,22 @@ printer from another client at the same time. If the outcome is uncertain, inspe
 the printer before taking further action. Closing the page cannot undo a command.
 Control behavior on physical hardware has not been verified.
 
+### X1 Carbon health notices
+
+On the **Panda Connect** page, `HMS 0C00-0100-0001-0004` means the toolhead
+camera lens may be dirty. Check the touchscreen and clean the lens when the
+printer is idle and cool. This is not a chamber camera connection error.
+
+Starting with `0.7.8`, that notice alone does not prevent **Review print** or
+**Start print** on an otherwise ready X1 Carbon (`01.12.01.00`) in `IDLE` or
+`FINISHED`. The printer must report zero print error. The notice stays visible;
+Panda does not clear it. Unknown, malformed or additional HMS entries still
+block dispatch. Use the printer's touchscreen for codes Panda does not explain.
+
+This exception does not apply to `STOPPED` or to pause, resume or cancel. Use
+the touchscreen for active jobs with an alert. Monitor the spool and print in
+person: progress does not prove filament is moving, and a jam may not raise HMS.
+
 ### After a stopped print
 
 The X1 Carbon can keep reporting `FAILED` for the previous print after you
@@ -621,7 +637,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.7.7`, license
+- **Module identity:** short name `panda-connect`, version `0.7.8`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -695,7 +711,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.7.7.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.7.8.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 
