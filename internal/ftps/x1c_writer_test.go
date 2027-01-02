@@ -183,6 +183,7 @@ func TestX1CWriterStoreRejectionCloses(t *testing.T) {
 func TestX1CWriterRefusesUnresumedStoreData(t *testing.T) {
 	f := newX1CFake(t)
 	f.dataTLS = &tls.Config{Certificates: f.config.Certificates, MaxVersion: tls.VersionTLS12, SessionTicketsDisabled: true}
+	f.storRead = make(chan x1cStoreRead, 1)
 	f.start(t)
 	w, err := OpenX1CWriter(x1cContext(t), f.address, f.pin, x1cTestCode)
 	if err != nil {
@@ -192,11 +193,15 @@ func TestX1CWriterRefusesUnresumedStoreData(t *testing.T) {
 	path := "/panda-" + strings.Repeat("1", 32) + ".part"
 	err = w.Stage(path, []byte("must not send"), nil)
 	requireX1CError(t, err, X1CStageDataTLS, 0, ErrX1CNotResumed)
-	f.mu.Lock()
-	_, stored := f.stored[path]
-	f.mu.Unlock()
-	if stored {
-		t.Fatal("STOR received data without a resumed TLS session")
+	// The fake still completes the handshake and reads to EOF, possibly after Stage returns. Wait for that read.
+	// An empty read is expected; any payload, or a connection cut inside a TLS record, is a failure.
+	select {
+	case got := <-f.storRead:
+		if len(got.body) != 0 || got.err != nil {
+			t.Fatalf("STOR read %d bytes without a resumed TLS session, error %v", len(got.body), got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake never finished reading the STOR data connection")
 	}
 	_, err = w.List("/", 1024)
 	requireX1CError(t, err, X1CStageRequest, 0, ErrX1CClosed)

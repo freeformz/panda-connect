@@ -37,6 +37,7 @@ type x1cFake struct {
 	stalled  chan struct{}     // signalled when stallAt is reached
 	release  chan struct{}     // closed at test cleanup
 	accepted atomic.Int64
+	storRead chan x1cStoreRead // when set, receives everything read from each STOR data connection
 
 	address, pin string
 	config       *tls.Config
@@ -45,6 +46,12 @@ type x1cFake struct {
 	commands []string
 	sockets  []io.Closer
 	wg       sync.WaitGroup
+}
+
+// x1cStoreRead is what the fake read from a STOR data connection, including any bytes read before a failure.
+type x1cStoreRead struct {
+	body []byte
+	err  error
 }
 
 func x1cCertificate(t *testing.T, notAfter time.Time) (*tls.Config, string) {
@@ -202,6 +209,9 @@ func (f *x1cFake) serve(socket net.Conn) {
 				continue
 			}
 			content, err := io.ReadAll(data)
+			if f.storRead != nil {
+				f.storRead <- x1cStoreRead{content, err}
+			}
 			if err != nil {
 				_ = raw.Close()
 				continue
