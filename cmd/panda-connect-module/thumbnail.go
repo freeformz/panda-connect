@@ -35,12 +35,14 @@ type thumbnailEntry struct {
 	stored             time.Time
 }
 
-// thumbnailCache keeps the image of at most one confirmed start per device, in memory only. Nothing fills it but a
-// start this process confirmed.
+// thumbnailCache keeps the image of at most one confirmed start per device, and of the last platesLimit confirmed
+// starts of all devices, in memory only. Nothing fills it but a start this process confirmed. Both share the image
+// bytes.
 type thumbnailCache struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	entries map[string]thumbnailEntry // by device id
+	recent  []*plateEntry             // newest first, one per host job, never modified once added
 }
 
 func newThumbnailCache() *thumbnailCache {
@@ -48,7 +50,7 @@ func newThumbnailCache() *thumbnailCache {
 }
 
 // confirm replaces the device's entry after a confirmed start, dropping the earlier image even if this start has none.
-// A nil cache keeps nothing.
+// The recent images of other host jobs stay. A nil cache keeps nothing.
 func (c *thumbnailCache) confirm(target x1cdispatch.Target, job confirmedJob, result x1cdispatch.Result) {
 	if c == nil {
 		return
@@ -57,6 +59,8 @@ func (c *thumbnailCache) confirm(target x1cdispatch.Target, job confirmedJob, re
 	defer c.mu.Unlock()
 	delete(c.entries, target.DeviceID)
 	c.expire()
+	// An image held for the host's row of this start no longer describes it.
+	c.recent = slices.DeleteFunc(c.recent, func(held *plateEntry) bool { return held.hostJob == job.host })
 	if job.host == "" || job.device != result.JobID || len(result.Thumbnail) == 0 ||
 		len(result.Thumbnail) > x1cpreview.ThumbnailMaxBytes {
 		return
@@ -70,8 +74,10 @@ func (c *thumbnailCache) confirm(target x1cdispatch.Target, job confirmedJob, re
 		}
 		delete(c.entries, oldest)
 	}
-	c.entries[target.DeviceID] = thumbnailEntry{principal: target.Principal, serial: target.Serial, epoch: target.Epoch,
+	entry := thumbnailEntry{principal: target.Principal, serial: target.Serial, epoch: target.Epoch,
 		hostJob: job.host, deviceJob: job.device, png: slices.Clone(result.Thumbnail), stored: c.now()}
+	c.entries[target.DeviceID] = entry
+	c.remember(target.DeviceID, entry)
 }
 
 // lookup returns the device's entry. Its image is never modified, only replaced.
@@ -90,6 +96,9 @@ func (c *thumbnailCache) expire() {
 			delete(c.entries, id)
 		}
 	}
+	c.recent = slices.DeleteFunc(c.recent, func(held *plateEntry) bool {
+		return now.Sub(held.stored) >= thumbnailLifetime
+	})
 }
 
 type thumbnailAnswer struct {

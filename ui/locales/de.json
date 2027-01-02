@@ -291,5 +291,7 @@
   "bedType_textured_plate": "Strukturierte PEI-Platte",
   "bedType_supertack_plate": "Kühlplatte SuperTack",
   "bedType_textured_cool_plate": "Strukturierte Kühlplatte",
-  "bedType_3d_effect_plate": "3D-Effekt-Platte"
+  "bedType_3d_effect_plate": "3D-Effekt-Platte",
+  "jobPlate": "Druckplattenvorschau",
+  "jobPlateCaption": "Aus der geprüften Druckdatei"
 }

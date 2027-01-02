@@ -291,5 +291,7 @@
   "bedType_textured_plate": "Textured PEI plate",
   "bedType_supertack_plate": "Cool plate SuperTack",
   "bedType_textured_cool_plate": "Textured cool plate",
-  "bedType_3d_effect_plate": "3D effect plate"
+  "bedType_3d_effect_plate": "3D effect plate",
+  "jobPlate": "Plate preview",
+  "jobPlateCaption": "From the reviewed print file"
 }

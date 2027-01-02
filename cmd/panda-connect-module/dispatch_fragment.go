@@ -22,6 +22,7 @@ func dispatchFragment(camera []byte) ([]byte, error) {
 	paths["/dispatch/{device}/review"] = dispatchReviewPath()
 	paths["/dispatch/{device}/start"] = dispatchStartPath()
 	paths["/jobs/{device}/thumbnail"] = thumbnailPath()
+	paths[platesRoute] = platesPath()
 	components, _ := document["components"].(map[string]any)
 	if components == nil {
 		components = make(map[string]any)
@@ -105,6 +106,7 @@ func dispatchSchemas() map[string]any {
 	}, "required": []string{"plate", "model", "nozzle", "filaments"}, "additionalProperties": false}
 	return map[string]any{
 		"Thumbnail": thumbnailSchema(),
+		"Plates":    platesSchema(),
 		"Review": map[string]any{"type": "object", "properties": map[string]any{
 			"token": map[string]any{"type": "string", "pattern": `^[0-9a-f]{32}$`},
 			"path":  map[string]any{"type": "string"}, "sha256": map[string]any{"type": "string", "pattern": `^[0-9a-f]{64}$`},

@@ -134,19 +134,29 @@ func TestCameraOverWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := info.Validate(); err != nil || !info.Answers(routesapi.MethodServe) ||
-		info.Version != "0.8.2" || info.Name != "panda-connect" {
+		info.Version != "0.8.3" || info.Name != "panda-connect" {
 		t.Fatalf("info = %+v %v", info, err)
 	}
 	if _, err := routesapi.ParseFragment(info.OpenAPI); err != nil {
 		t.Fatal(err)
 	}
-	for _, route := range []string{"/dispatch/{device}/review", "/dispatch/{device}/start", "/jobs/{device}/thumbnail"} {
+	for _, route := range []string{"/dispatch/{device}/review", "/dispatch/{device}/start", "/jobs/{device}/thumbnail",
+		"/jobs/plates"} {
 		if !strings.Contains(string(info.OpenAPI), route) {
 			t.Fatalf("missing route %s", route)
 		}
 	}
 	if got := enabled(); got != `{"enabled":false}` {
 		t.Fatalf("before configure: %s", got)
+	}
+
+	// The list of plates has no device in its path and is not taken for the route of one.
+	raw := call(routesapi.MethodServe, routesapi.Request{Method: http.MethodGet, Path: "/jobs/plates",
+		Principal: "user:observer", Headers: map[string][]string{"Accept": {"application/json"}}})
+	var plates routesapi.Response
+	if err := json.Unmarshal(raw, &plates); err != nil || plates.Status != http.StatusOK ||
+		string(plates.Body) != `{"plates":[]}` {
+		t.Fatalf("plates = %d %s %v", plates.Status, plates.Body, err)
 	}
 
 	settings := wirerpc.Settings{Config: json.RawMessage(`{"timeout":"2s","stale_after":"30s","live_camera":true}`)}

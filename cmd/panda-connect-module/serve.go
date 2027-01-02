@@ -44,6 +44,7 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	camera := cameraRoutesConfigured(devices, cameras, access, binding)
 	thumbnails := newThumbnailCache() // RAM only, for as long as the module runs
 	jobThumbnails := thumbnailRoutes(devices, access, thumbnails)
+	jobPlates := plateRoutes(devices, access, thumbnails)
 	dispatch := dispatchRoutes(devices, access, func() x1cdispatch.Dispatcher {
 		mu.Lock()
 		defer mu.Unlock()
@@ -56,6 +57,10 @@ func serve(ctx context.Context, channel io.ReadWriteCloser, cameras *bambu.X1CCa
 	methods[routesapi.MethodServe] = cancelOnStreamEnd(routesapi.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/dispatch/") {
 			dispatch.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == platesRoute {
+			jobPlates.ServeHTTP(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/jobs/") {

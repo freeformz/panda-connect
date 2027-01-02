@@ -568,13 +568,27 @@ reviewed plate when available. It comes from the same bytes as the SHA-256 in
 visual aid, not proof of the toolpath or a photo of the build plate.
 
 After a confirmed start, the same operator can see the image for the current
-print or, when idle, the most recent print. Panda checks both Connect's unique
-job ID and the printer's job ID. It never looks up the picture by filename,
-reads another archive for it or saves it to disk. Panda serves at most one
-image per printer (eight printers total) for up to 72 hours. A new confirmed
-start replaces it. A printer reconnect or module restart makes it unavailable.
-Older jobs and prints started elsewhere have no Panda thumbnail. Stock Connect's Jobs screen still
-uses file paths, not these job IDs, and is unchanged.
+print or, when idle, the most recent print on the Panda page. A new confirmed
+start replaces that page's image, even if the new job has none.
+
+**Jobs and history (`0.8.3`).** In Connect's **Jobs** list, look in the **Panda**
+column or open a job for a larger view. These are stock `job_column` and
+`job_section` extensions. The built-in file icon can still be a placeholder:
+Connect resolves it by printer file path and size, which can be reused by
+another archive. Panda does not invent a file path, enable **Print again** or
+read the SD card to fill in a missing image.
+
+Panda can show up to eight recent reviewed images across all printers and
+operators. Images stay in memory only. Panda stops serving them after 72 hours
+and drops expired entries on the next lookup or confirmed start. The Jobs view
+shares one request per refresh (`GET /jobs/plates` under the module namespace).
+For each image Panda checks the signed-in operator who started the print, their
+current permission to operate the printer, and both the Connect and printer
+job IDs. It checks the current and last jobs, consulting up to 16 recent
+ended jobs on that printer if needed. If a check fails, Panda leaves the
+printer's images out of the response. Reconnecting or restarting makes old
+images unavailable. A blank cell is normal for earlier prints, prints started
+elsewhere and jobs without a verified image.
 
 Since `0.7.7` the final start request must include all three boolean options.
 Reload an older page before reviewing. The driver sends explicit on/off values
@@ -600,7 +614,7 @@ will honor the settings. Do not swap the card or operate another client while
 reviewing or starting. The final file read, permission check and MQTT command
 cannot be made atomic on the printer.
 
-The two authenticated module routes require a user with permission to operate
+The two authenticated dispatch routes require a user with permission to operate
 this printer. They do not expose a generic `start_print` command, use a queue
 or submit on upload. The two-minute, single-use review is tied to that user,
 device, connection and printer evidence. Start rereads and hashes the file,
@@ -693,7 +707,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.8.2`, license
+- **Module identity:** short name `panda-connect`, version `0.8.3`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -721,7 +735,7 @@ Safari showed the standby illustration and Live button on both tabs without star
   and `ftps_port`) is rejected with `INVALID_CONFIG` before dialing.
 - **Manifest semantics note:** `module.yaml` requires `core: ">=0.1.0-beta.4"`
   and `core-driver.state`, `core-driver.capabilities`, `core-driver.ended`, `core-device.get`,
-  `core-device.jobs`, `core-access.check`, `core-camera.accept`, `core-driver.content` and
+  `core-device.jobs`, `core-device.job_history`, `core-access.check`, `core-camera.accept`, `core-driver.content` and
   `core-driver.progress`. The installer also asks for a persistent module data
   directory (`needs.data`) for the dispatch journal, not a database or listener.
   The non-sequential `core.feature.file_upload` baseline
@@ -770,7 +784,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.8.2.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.8.3.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

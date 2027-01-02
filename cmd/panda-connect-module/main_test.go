@@ -81,7 +81,8 @@ func TestModuleManifest(t *testing.T) {
 			caps = append(caps, req.Capability)
 		}
 	}
-	wantCaps := []string{"access.check", "camera.accept", "device.get", "device.jobs", "driver.capabilities", "driver.content", "driver.ended", "driver.progress", "driver.state"}
+	wantCaps := []string{"access.check", "camera.accept", "device.get", "device.job_history", "device.jobs",
+		"driver.capabilities", "driver.content", "driver.ended", "driver.progress", "driver.state"}
 	if !reflect.DeepEqual(caps, wantCaps) {
 		t.Fatalf("required capabilities = %v, want %v", caps, wantCaps)
 	}
@@ -92,8 +93,12 @@ func TestModuleManifest(t *testing.T) {
 		Entry:   "ui/index.js",
 		Library: ">=0.1.0 <1.0.0",
 		Contributes: manifest.Contributes{
-			Pages:    []manifest.Page{{Path: "files", Title: "Panda Connect", Icon: "printer"}},
-			Sections: map[manifest.SlotName][]manifest.Section{manifest.SlotCameraView: {{ID: "x1c", Title: "X1 Carbon"}}},
+			Pages: []manifest.Page{{Path: "files", Title: "Panda Connect", Icon: "printer"}},
+			Sections: map[manifest.SlotName][]manifest.Section{
+				manifest.SlotCameraView: {{ID: "x1c", Title: "X1 Carbon"}},
+				manifest.SlotJobColumn:  {{ID: "panda-plate", Title: "Panda"}},
+				manifest.SlotJobSection: {{ID: "panda-plate", Title: "Panda Connect"}},
+			},
 		},
 	}
 	if !reflect.DeepEqual(held.UI, wantUI) {

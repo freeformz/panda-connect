@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.8.2
+version: 0.8.3
 license: AGPL-3.0-only
 contract_major: 1
 needs:
@@ -16,6 +16,7 @@ require:
   core-camera.accept: "*"
   core-device.get: "*"
   core-device.jobs: "*"
+  core-device.job_history: "*"
 permissions:
   - operate
 checks:
@@ -78,6 +79,12 @@ ui:
   entry: ui/index.js
   library: ">=0.1.0 <1.0.0"
   contributes:
+    job_column:
+      - id: panda-plate
+        title: Panda
+    job_section:
+      - id: panda-plate
+        title: Panda Connect
     camera_view:
       - id: x1c
         title: X1 Carbon
