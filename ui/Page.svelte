@@ -5,7 +5,7 @@
   import { controlAlert, controlsOutdated, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
   import { activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, observedStages, occupied,
-    printerStatus, revokesReceipt, watchDevice } from './dispatch.js';
+    printerStatus, revokesReceipt, stageName, watchDevice } from './dispatch.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -284,11 +284,6 @@
     const name = device.name?.trim();
     if (name && name !== device.id) return name;
     return numbers.size === 1 ? 'X1 Carbon' : t('unnamed', { number: numbers.get(device.id) });
-  }
-
-  function stageName(code) {
-    if (code === null || code === 255) return t('stageUnknown');
-    return code <= 14 ? t(`stage_${code}`) : t('stageOther', { number: code });
   }
 
   function timeLeft(seconds) {
@@ -879,7 +874,7 @@
           {/if}
           {#if liveStages}
             <p data-stage-current data-code={liveStages.current}>
-              {t('stageCurrent', { stage: stageName(liveStages.current) })}</p>
+              {t('stageCurrent', { stage: stageName(t, liveStages.current) })}</p>
           {/if}
         </div>
         {#if controlsReady}
@@ -1093,7 +1088,7 @@
 
 {#snippet stageSeen(observed)}
   <p data-stage-seen>{observed.seen.length
-    ? t('stageSeen', { stages: observed.seen.map(stageName).join(', ') }) : t('stageSeenNone')}</p>
+    ? t('stageSeen', { stages: observed.seen.map(code => stageName(t, code)).join(', ') }) : t('stageSeenNone')}</p>
 {/snippet}
 
 <!-- A finished job keeps everything behind the disclosure; a running one already shows the key stages above it. -->
@@ -1107,9 +1102,10 @@
       <p>{t('stageTruncated')}</p>
     {/if}
     {#if observed.recent.length}
-      <ol aria-label={t('stageHistory')}>
+      <!-- The explicit role keeps Safari announcing a list without markers as one. -->
+      <ol role="list" aria-label={t('stageHistory')}>
         {#each observed.recent as code}
-          <li data-code={code}>{stageName(code)}</li>
+          <li data-code={code}>{stageName(t, code)}</li>
         {/each}
       </ol>
     {:else}
@@ -1248,7 +1244,11 @@
   .stages { margin-top: .5rem; }
   .stages > p, .stage-history { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .stage-history summary { padding-block: .35rem; }
-  .stage-history ol { margin: .25rem 0; padding-inline-start: 1.75rem; columns: 14rem; }
+  /* One trail in reading order. Each arrow is part of the item it leads to, so that it wraps with it. */
+  .stage-history ol { display: flex; flex-wrap: wrap; gap: .15rem .4em; margin: .25rem 0; padding: 0;
+    list-style: none; }
+  /* The second declaration hides the arrow from screen readers where the browser supports alternative text. */
+  .stage-history li + li::before { content: '→'; content: '→' / ''; margin-inline-end: .4em; }
   .tag { font-size: .75rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase;
     color: var(--muted-foreground, inherit); }
   .guidance, .job .control-status, [data-controls-refresh] { margin-top: .5rem; }

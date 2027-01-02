@@ -40,9 +40,13 @@ test('one Dispatch mount, one preview area per state and the stable selectors', 
 });
 
 test('stage and plate names exist in both languages and their selectors are stable', () => {
-  const keys = [...[...Array(15).keys()].map(code => `stage_${code}`), ...['cool_plate', 'eng_plate', 'hot_plate',
+  const stageKeys = [...Array(78).keys()].map(code => `stage_${code}`);
+  const keys = [...stageKeys, 'stageUnknown', 'stageOther', ...['cool_plate', 'eng_plate', 'hot_plate',
     'textured_plate', 'supertack_plate', 'textured_cool_plate', '3d_effect_plate'].map(plate => `bedType_${plate}`)];
-  for (const strings of locales) assert.deepEqual(keys.filter(key => !strings[key]), []);
+  for (const strings of locales) {
+    assert.deepEqual(keys.filter(key => !strings[key]), []);
+    assert.deepEqual(Object.keys(strings).filter(key => /^stage_/.test(key)).sort(), stageKeys.toSorted());
+  }
   // Stages 7 and 8 are worded as in OrcaSlicer.
   assert.deepEqual([locales[0].stage_7, locales[0].stage_8], ['Heating nozzle', 'Calibrating dynamic flow']);
   for (const part of ['data-stage-current', 'data-stage-history', 'data-stage-seen']) {

@@ -171,6 +171,44 @@ const plate = '[data-sliced-plate]';
 
 const textOf = selector => `${el(selector)}?.innerText.replace(/\\s+/g, ' ').trim()`;
 const reads = (selector, text) => wait(`${textOf(selector)}?.includes(${JSON.stringify(text)})`, 200);
+// The open history is one list in reading order, wrapping like text, with an arrow leading each item but the first.
+async function trail(names) {
+  const { flow, left, right, items } = await evaluate(`(() => {
+    const list = ${el(history)}.querySelector('ol');
+    const style = getComputedStyle(list);
+    const { left, right } = list.getBoundingClientRect();
+    return { left, right, flow: [list.tagName, style.display, style.flexWrap, style.columnCount, style.columnWidth],
+      items: [...list.children].map(item => {
+        const { left, right, top, bottom } = item.getBoundingClientRect();
+        const first = document.createRange();
+        first.setStart(item.firstChild, 0);
+        first.setEnd(item.firstChild, 1);
+        const letter = first.getBoundingClientRect();
+        return { tag: item.tagName, code: item.dataset.code, text: item.textContent, left, right, top, bottom,
+          arrow: getComputedStyle(item, '::before').content, indent: letter.left - left, drop: letter.top - top };
+      }) };
+  })()`);
+  assert.deepEqual(flow, ['OL', 'flex', 'wrap', 'auto', 'auto']);
+  assert.deepEqual(items.map(item => item.text), names);
+  assert.deepEqual(items.map(item => item.code), names.map(name => name.match(/\d+(?=\)?$)/)[0]));
+  items.forEach((item, i) => {
+    assert.equal(item.tag, 'LI');
+    assert(item.left >= left - 1 && item.right <= right + 1, `${item.text} leaves the list`);
+    // The arrow shares the first line with the item's first letter, so it is never left at the end of a line.
+    assert(item.drop < 8, `${item.text}: arrow on a line of its own`);
+    if (!i) {
+      assert.equal(item.arrow, 'none');
+      assert(item.indent < 1, 'nothing leads the first item');
+      return;
+    }
+    assert.match(item.arrow, /→/);
+    assert(item.indent > 8, `${item.text}: no room for its arrow`);
+    const before = items[i - 1];
+    assert(item.top >= before.bottom - 1 || (Math.abs(item.top - before.top) < 1 && item.left >= before.right),
+      `${item.text} must follow ${before.text}`);
+  });
+  return new Set(items.map(item => Math.round(item.top))).size;
+}
 async function startReview() {
   await click(el(review));
   await appear(panel);
@@ -353,14 +391,24 @@ try {
 
   // Stages: the current one, the key ones, and the transitions behind a closed disclosure. They follow the watch.
   await open('state=printing&lang=de', 390);
-  await reads(current, 'Bettoberfläche wird gescannt');
-  await reads(seen, 'Vibrationskompensation, Druckplattentyp wird erkannt, Bettoberfläche wird gescannt');
+  await reads(current, 'Bettoberfläche wird gescannt (9)');
+  await reads(seen, 'Vibrationskompensation (3), Druckplattentyp wird erkannt (11), Bettoberfläche wird gescannt (9)');
   await holds(`!${el(history)}.open`, 'the history starts closed');
   await click(`${el(history)}.querySelector('summary')`);
-  await reads(history, 'Phase 42');
+  for (const label of ['Warten auf Heizbetttemperatur (54)', 'Drucken (0)', 'Phase 78']) await reads(history, label);
   await fits();
-  await evaluate('fixture.setStage(10)');
-  await reads(current, 'Erste Schicht wird geprüft');
+  // Each newer stage, up to the longest names, follows on the narrowest phone without widening it.
+  await resize(320);
+  for (const [code, label] of [[54, 'Warten auf Heizbetttemperatur (54)'], [0, 'Drucken (0)'], [78, 'Phase 78'],
+    [28, 'Pause: Problem mit der Druckraumtemperaturregelung (28)'],
+    [75, 'Heizbettunterseite wird auf Fremdkörper geprüft (75)'], [10, 'Erste Schicht wird geprüft (10)']]) {
+    await evaluate(`fixture.setStage(${code})`);
+    await reads(current, label);
+    await holds(`${el(current)}.dataset.code === '${code}'`, 'the current stage keeps its code');
+    await fits();
+  }
+  await holds(`!document.body.innerText.includes('stage_')`, 'no raw message keys');
+  await resize(390);
   await holds(`${el(history)}.open`, 'a newer read must not close the history');
   await evaluate('fixture.setStage(null)');
   await reads(current, 'Unbekannt');
@@ -398,9 +446,37 @@ try {
     assert.equal(await count('[data-job-thumbnail]'), pictures);
     await gone(current, seen, '[data-action]');
     await click(`${el(history)}.querySelector('summary')`);
-    await reads(seen, 'Vibration compensation');
+    await reads(seen, 'Vibration compensation (3)');
+    for (const label of ['Waiting for bed temperature (54)', 'Printing (0)', 'Stage 78']) await reads(history, label);
     await fits();
     await traffic(0, 0);
+  }
+
+  // The history is a compact trail, for a running print and an ended one, in both languages and down to 320px.
+  const trails = [
+    ['', ['Waiting for bed temperature (54)', 'Cleaning nozzle tip (14)', 'Auto bed leveling (1)']],
+    ['&lang=de', ['Warten auf Heizbetttemperatur (54)', 'Düsenspitze wird gereinigt (14)',
+      'Automatisches Bett-Leveling (1)']],
+  ];
+  // Unnamed codes and the longest German names take their place in the same trail.
+  const odd = [
+    ['', '54,14,1,78', [...trails[0][1], 'Stage 78']],
+    ['&lang=de', '28,75,78', ['Pause: Problem mit der Druckraumtemperaturregelung (28)',
+      'Heizbettunterseite wird auf Fremdkörper geprüft (75)', 'Phase 78']],
+  ];
+  for (const state of ['printing', 'finished']) {
+    for (const [lang, codes, names] of [...trails.map(([lang, names]) => [lang, '54,14,1', names]), ...odd]) {
+      await open(`state=${state}&trail=${codes}${lang}`, 1280);
+      await appear(history);
+      await holds(`!!${el(history)}.closest('.job.${state === 'printing' ? 'active' : 'last'}')`, `${state} print`);
+      await click(`${el(history)}.querySelector('summary')`);
+      const wide = await trail(names);
+      if (codes === '54,14,1') assert.equal(wide, 1, 'three stages share one wide line');
+      await resize(320);
+      assert(await trail(names) > 1, 'a narrow trail wraps');
+      await fits();
+      await traffic(0, 0);
+    }
   }
 
   // A print starting elsewhere retires an armed review. Device reads are a few seconds apart.

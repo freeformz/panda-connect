@@ -4,7 +4,7 @@ import test from 'node:test';
 import { controlAlert } from './controls.js';
 import {
   activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, observedStages, occupied, printerStatus,
-  readDispatchSnapshot, reviewDispatch, revokesReceipt, slicedPlate, startDispatch, thumbnailBlob, watchDevice }
+  readDispatchSnapshot, reviewDispatch, revokesReceipt, slicedPlate, stageName, startDispatch, thumbnailBlob, watchDevice }
   from './dispatch.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
@@ -721,6 +721,41 @@ test('unknown stages stay unknown and malformed or contradictory observations ar
   // An ended job has no current stage, but a contradiction still counts against its report.
   const ended = { '/state': 'FINISHED', '/bambu/gcode_state': 'FINISH' };
   assert.equal(observedStages(staged(ended, { current: 3 })), null);
+});
+
+// As the host translates: a missing key comes back raw, which no rendering may show.
+const translator = async lang => {
+  const strings = JSON.parse(await readFile(new URL(`./locales/${lang}.json`, import.meta.url), 'utf8'));
+  return (key, values) => (strings[key] ?? key).replace(/\{(\w+)\}/g, (all, name) => values?.[name] ?? all);
+};
+
+test('names every verified stage with its code in both languages', async () => {
+  const [en, de] = await Promise.all(['en', 'de'].map(translator));
+  for (const t of [en, de]) {
+    for (let code = 0; code <= 77; code++) {
+      const label = stageName(t, code);
+      assert.ok(label.endsWith(` (${code})`) && !label.includes('stage'), label);
+    }
+  }
+  const english = {
+    0: 'Printing', 9: 'Scanning bed surface', 10: 'Inspecting first layer', 15: 'Checking extruder temperature',
+    50: 'Adjusting bed temperature', 54: 'Waiting for bed temperature',
+    65: 'Calibrating nozzle clumping detection position', 77: 'Preparing AMS',
+  };
+  for (const [code, name] of Object.entries(english)) assert.equal(stageName(en, Number(code)), `${name} (${code})`);
+  assert.equal(stageName(de, 0), 'Drucken (0)');
+  assert.equal(stageName(de, 10), 'Erste Schicht wird geprüft (10)');
+  assert.equal(stageName(de, 54), 'Warten auf Heizbetttemperatur (54)');
+});
+
+test('an unrecognized stage keeps only its number and no stage stays unknown', async () => {
+  const [en, de] = await Promise.all(['en', 'de'].map(translator));
+  for (const code of [78, 254]) {
+    assert.deepEqual([stageName(en, code), stageName(de, code)], [`Stage ${code}`, `Phase ${code}`]);
+  }
+  for (const code of [null, 255]) {
+    assert.deepEqual([stageName(en, code), stageName(de, code)], ['Unknown', 'Unbekannt']);
+  }
 });
 
 test('stage observations change no alert, eligibility or job display', async () => {

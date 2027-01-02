@@ -198,6 +198,14 @@ export function slicedPlate(review) {
 }
 
 const stageNumber = value => Number.isInteger(value) && value >= 0 && value <= 254;
+// The last code named by get_stage_string in BambuStudio's DeviceManager.cpp (37b8262f), which names all from 0.
+const lastNamedStage = 77;
+
+/** A reported stage in the reader's language with its code, or only its number when it has no name. Display only. */
+export function stageName(t, code) {
+  if (code === null || code === 255) return t('stageUnknown');
+  return code <= lastNamedStage ? `${t(`stage_${code}`)} (${code})` : t('stageOther', { number: code });
+}
 
 /**
  * The printer stages observed for the job this device report names, or null when the report carries no well-formed

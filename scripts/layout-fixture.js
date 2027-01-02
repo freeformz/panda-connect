@@ -21,7 +21,12 @@ const device = {
   vendor: 'Bambu Lab', model: 'X1 Carbon', retired: false, capability_epoch: 1, actions: ['observe', 'operate'],
   verbs: ['core.command.pause_print', 'core.command.resume_print', 'core.command.stop_print'],
 };
-const stages = { job_id: 'task:1', current: 9, recent: [2, 3, 11, 42, 9], truncated: true, seen: [3, 11, 9] };
+const stages = { job_id: 'task:1', current: 9, recent: [2, 54, 0, 3, 11, 78, 9], truncated: true, seen: [3, 11, 9] };
+// `trail` replaces the recent stages, such as 54,14,1. A running job is in the last one.
+if (params.has('trail')) {
+  stages.recent = params.get('trail').split(',').map(Number);
+  stages.current = stages.recent.at(-1);
+}
 // The printer starts or stops printing; the page only learns of it from its next read.
 function setPrinting(on) {
   device.job = on ? { ...job, running: true } : null;

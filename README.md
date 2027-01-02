@@ -439,6 +439,12 @@ history to see up to 32 recent stage changes. Panda separately remembers whether
 compensation** (3), **bed surface scanning** (9), **first-layer inspection** (10) or **plate identification**
 (11), even if those stages have scrolled out of the list. Scanning the bed is not inspecting the first layer.
 
+From `0.8.2`, the current stage, key stages and history show a name and the original code, such as
+**Waiting for bed temperature (54)**. The history reads from oldest to newest, with arrows between stages.
+Names follow the
+[Bambu Studio stage list](https://github.com/bambulab/BambuStudio/blob/37b8262fb69d520d4350a247476e72b22ea8a3bf/src/slic3r/GUI/DeviceManager.cpp#L137-L292).
+Not all stages apply to the X1 Carbon. Unrecognized codes keep their number; unavailable values show as unknown.
+
 Panda collects `print.stg_cur` from status messages in the module, not by sampling the page or camera. Brief
 stages can be recorded while the page is closed. The `/bambu/stages` device state contains `job_id` (the
 printer job ID), `current`, `recent`, `truncated` and `seen`. History can remain visible for an ended job
@@ -687,7 +693,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.8.1`, license
+- **Module identity:** short name `panda-connect`, version `0.8.2`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -764,7 +770,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.8.1.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.8.2.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 
