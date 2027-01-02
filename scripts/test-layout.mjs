@@ -79,7 +79,7 @@ const exited = new Promise(resolve => {
   chrome.on('error', error => end(error.message));
   chrome.on('exit', (code, signal) => end(signal ?? code));
 });
-const watchdog = setTimeout(() => chrome.kill('SIGKILL'), 90_000);
+const watchdog = setTimeout(() => chrome.kill('SIGKILL'), 150_000);
 for (const pipe of [chrome.stdio[3], chrome.stdio[4]]) pipe.on('error', () => {});
 chrome.stdio[4].setEncoding('utf8').on('data', data => {
   const messages = (buffer + data).split('\0');
@@ -164,7 +164,13 @@ const start = '[data-dispatch-start]';
 const bed = '[data-dispatch-bed]';
 const source = '[data-dispatch-source]';
 const picture = 'img:not([data-job-thumbnail])';
+const current = '[data-stage-current]';
+const history = '[data-stage-history]';
+const seen = '[data-stage-seen]';
+const plate = '[data-sliced-plate]';
 
+const textOf = selector => `${el(selector)}?.innerText.replace(/\\s+/g, ' ').trim()`;
+const reads = (selector, text) => wait(`${textOf(selector)}?.includes(${JSON.stringify(text)})`, 200);
 async function startReview() {
   await click(el(review));
   await appear(panel);
@@ -213,6 +219,7 @@ try {
   await startReview();
   await appear(thumbnail);
   assert.equal(await count(picture), 1, 'the reviewed picture replaces the preview');
+  await reads(plate, 'Textured PEI plate');
   await click(el(bed)); // Ticked too early, then invalidated by choosing a source.
   await choose('A1');
   await unconfirmed();
@@ -263,6 +270,7 @@ try {
   await traffic(0, 0);
   await startReview();
   await arm();
+  await reads(plate, 'Strukturierte PEI-Platte');
   await fits();
   for (const selector of [back, cancel, start]) {
     await holds(`fixture.box('${selector}').left >= 0 && fixture.box('${selector}').right <= innerWidth`,
@@ -342,6 +350,58 @@ try {
   await click(el('[data-action=cancel]'));
   await gone('[data-action=confirm]', review);
   await traffic(0, 0);
+
+  // Stages: the current one, the key ones, and the transitions behind a closed disclosure. They follow the watch.
+  await open('state=printing&lang=de', 390);
+  await reads(current, 'Bettoberfläche wird gescannt');
+  await reads(seen, 'Vibrationskompensation, Druckplattentyp wird erkannt, Bettoberfläche wird gescannt');
+  await holds(`!${el(history)}.open`, 'the history starts closed');
+  await click(`${el(history)}.querySelector('summary')`);
+  await reads(history, 'Phase 42');
+  await fits();
+  await evaluate('fixture.setStage(10)');
+  await reads(current, 'Erste Schicht wird geprüft');
+  await holds(`${el(history)}.open`, 'a newer read must not close the history');
+  await evaluate('fixture.setStage(null)');
+  await reads(current, 'Unbekannt');
+  // A returning tab shows nothing from before it was hidden, until the watch has read again.
+  const stageless = `!${el(current)} && !${el(history)} && !${el(seen)}`;
+  await evaluate('fixture.setHidden(true)');
+  await holds(stageless, 'a hidden page must drop its stages');
+  await evaluate('fixture.setHidden(false)');
+  await holds(stageless, 'a returning page must wait for a new read');
+  await wait(`!!${el(current)}`, 200);
+  // Neither does a read requested before the page was hidden, however late it answers.
+  await evaluate('fixture.holdReads = true');
+  await wait('!!fixture.releaseRead', 200);
+  await evaluate('fixture.setHidden(true); fixture.setHidden(false); fixture.holdReads = false; fixture.releaseRead()');
+  await sleep(300);
+  await holds(stageless, 'an earlier read must not bring stages back');
+  await wait(`!!${el(current)}`, 200);
+  await evaluate('fixture.failReads = true');
+  await wait(`!${el(current)} && !${el(history)} && !${el(seen)}`, 200);
+  await evaluate('fixture.failReads = false');
+  await appear(current);
+  await evaluate('fixture.setFinished()');
+  await wait(`!${el(current)}`, 200);
+  await appear(history);
+  await holds(`!!${el(history)}.closest('.job.last')`, 'an ended job belongs to the last print');
+  await evaluate('fixture.setPrinting(false)');
+  await wait(`!${el(history)} && !${el(seen)}`, 200);
+  await traffic(0, 0);
+
+  // A finished job keeps everything behind its disclosure, with or without a picture.
+  for (const [query, pictures] of [['state=finished', 1], ['state=finished&thumbnail=none', 0]]) {
+    await open(query, 390);
+    await appear(history);
+    await sleep(300);
+    assert.equal(await count('[data-job-thumbnail]'), pictures);
+    await gone(current, seen, '[data-action]');
+    await click(`${el(history)}.querySelector('summary')`);
+    await reads(seen, 'Vibration compensation');
+    await fits();
+    await traffic(0, 0);
+  }
 
   // A print starting elsewhere retires an armed review. Device reads are a few seconds apart.
   await open('', 1280);

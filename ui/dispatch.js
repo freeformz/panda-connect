@@ -181,6 +181,48 @@ export function activeJob(device, fallbackName = '') {
   };
 }
 
+// Vibration compensation, bed surface scan, first layer inspection and build plate identification.
+const keyStages = new Set([3, 9, 10, 11]);
+// The /state each gcode_state of a job is reported as, per hostState in internal/telemetry/h3c.go. A verified clean stop
+// reports its failed job as STOPPED.
+const hostStates = new Map([['PREPARE', ['BUSY']], ['RUNNING', ['PRINTING']], ['PAUSE', ['PAUSED']],
+  ['FINISH', ['FINISHED']], ['FAILED', ['ERROR', 'STOPPED']]]);
+// Reviewed slice metadata. An exact match is only ever shown, never sent back.
+const plateTypes = new Set(['cool_plate', 'eng_plate', 'hot_plate', 'textured_plate', 'supertack_plate',
+  'textured_cool_plate', '3d_effect_plate']);
+
+/** The plate a reviewed file was sliced for, or null when the review doesn't say so exactly. Display only. */
+export function slicedPlate(review) {
+  const value = review?.slice?.bed_type;
+  return plateTypes.has(value) ? value : null;
+}
+
+const stageNumber = value => Number.isInteger(value) && value >= 0 && value <= 254;
+
+/**
+ * The printer stages observed for the job this device report names, or null when the report carries no well-formed
+ * ones for it. `active` is false once that job has finished or failed, and there is then no current stage. Display
+ * only: observations can miss stages and say nothing about success, and nothing here enables an action.
+ */
+export function observedStages(device) {
+  const state = device?.state;
+  const stages = state?.['/bambu/stages'];
+  const jobId = state?.['/job/id'];
+  if (device?.connected !== true || typeof jobId !== 'string' || !jobId || stages?.job_id !== jobId
+      || (device.job?.device_job_id ?? jobId) !== jobId) return null;
+  const gcode = state['/bambu/gcode_state'];
+  if (!hostStates.get(gcode)?.includes(state['/state'])) return null;
+  const { current, recent, seen, truncated } = stages;
+  if (typeof truncated !== 'boolean' || !Array.isArray(recent) || recent.length > 32 || !recent.every(stageNumber)
+      || !Array.isArray(seen) || seen.length > keyStages.size || !seen.every(code => keyStages.has(code))
+      || new Set(seen).size !== seen.length) return null;
+  // 255 is the printer's word for no known stage. A known current stage is always the last transition.
+  const known = current === 255 ? null : current;
+  if (known !== null && (!stageNumber(known) || known !== recent.at(-1))) return null;
+  const active = gcode !== 'FINISH' && gcode !== 'FAILED';
+  return { jobId, gcode, active, current: active ? known : null, recent: [...recent], seen: [...seen], truncated };
+}
+
 /** True when a report shows the printer or a job is no longer at rest, so no print may be reviewed or started. */
 export function occupied(device) {
   const state = device?.state?.['/state'];

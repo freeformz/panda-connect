@@ -18,7 +18,7 @@ const (
 	// X1CModuleName is the short module name for the out-of-process X1C monitor.
 	X1CModuleName = "panda-connect"
 	// X1CModuleVersion is the version declared in the module manifest and plugin info.
-	X1CModuleVersion = extension.Version("0.8.0")
+	X1CModuleVersion = extension.Version("0.8.1")
 	// X1CProductName is the exact ota.product_name reported by the X1 Carbon.
 	X1CProductName = "Bambu Lab X1-Carbon"
 )

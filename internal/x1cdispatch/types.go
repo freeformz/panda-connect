@@ -7,13 +7,20 @@ import (
 
 var errOptions = errors.New("print options must be exactly three booleans")
 
+// BedTypes are the only plate identifiers that Slice.BedType repeats from a slicer's plate metadata.
+var BedTypes = []string{"cool_plate", "eng_plate", "hot_plate", "textured_plate", "supertack_plate", "textured_cool_plate",
+	"3d_effect_plate"}
+
 // Slice describes a verified single-plate archive. Filament IDs are one-based; do not compress sparse IDs.
 type Slice struct {
-	Plate         int        `json:"plate"`
-	Model         string     `json:"model"`
-	Nozzle        string     `json:"nozzle"`
-	Filaments     []Filament `json:"filaments"`
-	FilamentCount int        `json:"-"`
+	Plate     int        `json:"plate"`
+	Model     string     `json:"model"`
+	Nozzle    string     `json:"nozzle"`
+	Filaments []Filament `json:"filaments"`
+	// BedType is the plate the slicer says this one was sliced for, one of BedTypes, or empty if unknown. It is only
+	// information for the operator: nothing reads it back, and it says nothing about the plate in the printer.
+	BedType       string `json:"bed_type,omitempty"`
+	FilamentCount int    `json:"-"`
 }
 type Filament struct {
 	ID       int    `json:"id"`

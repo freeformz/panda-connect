@@ -1,6 +1,6 @@
 name: panda-connect
 kind: driver
-version: 0.8.0
+version: 0.8.1
 license: AGPL-3.0-only
 contract_major: 1
 needs:

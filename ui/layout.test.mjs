@@ -39,6 +39,20 @@ test('one Dispatch mount, one preview area per state and the stable selectors', 
   assert.match(dispatch, /const ready = \$derived\([^;]*clearBed/);
 });
 
+test('stage and plate names exist in both languages and their selectors are stable', () => {
+  const keys = [...[...Array(15).keys()].map(code => `stage_${code}`), ...['cool_plate', 'eng_plate', 'hot_plate',
+    'textured_plate', 'supertack_plate', 'textured_cool_plate', '3d_effect_plate'].map(plate => `bedType_${plate}`)];
+  for (const strings of locales) assert.deepEqual(keys.filter(key => !strings[key]), []);
+  // Stages 7 and 8 are worded as in OrcaSlicer.
+  assert.deepEqual([locales[0].stage_7, locales[0].stage_8], ['Heating nozzle', 'Calibrating dynamic flow']);
+  for (const part of ['data-stage-current', 'data-stage-history', 'data-stage-seen']) {
+    assert.ok(page.includes(part), part);
+  }
+  assert.ok(dispatch.includes('data-sliced-plate'));
+  // Stage observations only ever reach the display.
+  assert.doesNotMatch(dispatch, /observedStages|bambu\/stages/);
+});
+
 test('stop stays typed, a review drops the preview and only a requested refresh dismisses uncertainty', () => {
   assert.match(page, /if \(controlAction === 'stop' && controlStopConfirmation !== 'stop'\) return;/);
   assert.match(page, /disabled=\{[^}]*controlAction === 'stop' && controlStopConfirmation !== 'stop'/);

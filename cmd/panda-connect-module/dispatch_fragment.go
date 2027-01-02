@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+
+	"github.com/skaronator/panda-connect/internal/x1cdispatch"
 )
 
 // dispatchFragment extends the camera OpenAPI document without changing the
@@ -95,6 +97,11 @@ func dispatchSchemas() map[string]any {
 	slice := map[string]any{"type": "object", "properties": map[string]any{
 		"plate": map[string]any{"type": "integer", "minimum": 1}, "model": map[string]any{"type": "string"},
 		"nozzle": map[string]any{"type": "string"}, "filaments": map[string]any{"type": "array", "items": filament},
+		"bed_type": map[string]any{
+			"type": "string", "enum": x1cdispatch.BedTypes,
+			"description": "The plate type the reviewed plate was sliced for, according to its slicer metadata. Omitted if " +
+				"unknown. Information only: it is not a start option and does not detect the plate in the printer.",
+		},
 	}, "required": []string{"plate", "model", "nozzle", "filaments"}, "additionalProperties": false}
 	return map[string]any{
 		"Thumbnail": thumbnailSchema(),

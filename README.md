@@ -432,6 +432,21 @@ was refused while the partial file remained. The offline installer upgraded
 from `0.4.0` and rolled back with uploads both disabled and enabled, preserving
 browsing, live camera settings and a synthetic native camera binding.
 
+### X1 Carbon print stages
+
+The Panda page shows the stage reported by the printer and a history for the same job (`0.8.1`). Expand the
+history to see up to 32 recent stage changes. Panda separately remembers whether the printer reported **vibration
+compensation** (3), **bed surface scanning** (9), **first-layer inspection** (10) or **plate identification**
+(11), even if those stages have scrolled out of the list. Scanning the bed is not inspecting the first layer.
+
+Panda collects `print.stg_cur` from status messages in the module, not by sampling the page or camera. Brief
+stages can be recorded while the page is closed. The `/bambu/stages` device state contains `job_id` (the
+printer job ID), `current`, `recent`, `truncated` and `seen`. History can remain visible for an ended job
+while the printer still identifies it. It resets on idle, reconnect or a change of job identity, including
+a change to a known filename or job name. It is not a permanent Connect Jobs record. Stages can be missed,
+particularly before the printer identifies the job. A reported stage is not proof of successful calibration,
+inspection, extrusion or adhesion. No stage enables an action.
+
 ### X1 Carbon job controls
 
 **Experimental and off by default.** Set the module option `allow_print_controls`
@@ -525,12 +540,21 @@ private IPv4 X1 Carbon on `01.12.01.00`. Uploads and job controls are independen
 3. Choose **Time lapse** (off), **Bed leveling** (on) and **Flow calibration**
    (off) for this print. Each review starts with these defaults. The printer
    decides whether it can run a requested calibration or record a time lapse
-   for the slice. Plate type stays automatic; vibration calibration and layer
-   inspection stay off.
+   for the slice. The fixed values are requests, not readings from the printer.
 4. Verify the slice is trusted, the bed is clear, the correct plate is installed
    and the physical sources match. Confirm that the build plate is clear and
    ready, then choose **Start print** once. Changing a source or print option clears
    the confirmation. No checkbox, source selection or upload starts a print.
+
+**Plate and printer settings (`0.8.1`).** Check the plate type in the review against the plate you installed.
+Panda reads the reviewed plate's `Metadata/plate_N.json` from memory and reports a recognized `bed_type` as
+optional `slice.bed_type`. This is a slicer hint, not a check of the G-code or physical plate. If unknown, check
+in the slicer. Re-slice for a different plate: sending `bed_type: auto` does not rewrite temperatures or offsets,
+and does not mean build plate detection is enabled.
+
+Panda sends `vibration_cali: false` and `layer_inspect: false`. The slice can still contain a quick mechanical
+check and first-layer scan instructions. The printer also has a separate first-layer inspection setting. Panda
+neither reads nor changes that setting. Check the reported stages rather than assuming which checks ran.
 
 **Plate thumbnails (`0.7.9`).** The Panda page shows the slicer's image of the
 reviewed plate when available. It comes from the same bytes as the SHA-256 in
@@ -663,7 +687,7 @@ Safari showed the standby illustration and Live button on both tabs without star
 
 ### Module contract
 
-- **Module identity:** short name `panda-connect`, version `0.8.0`, license
+- **Module identity:** short name `panda-connect`, version `0.8.1`, license
   `AGPL-3.0-only`, Go module path `github.com/skaronator/panda-connect`
   (derived namespace `com.github.aux.skaronator.panda-connect`, qualified
   driver type `com.github.aux.skaronator.panda-connect/panda-connect`).
@@ -740,7 +764,7 @@ existing release directory, and writes:
 - `$OUT_DIR/panda-connect/panda-connect_linux_arm64` (static, stripped, `-trimpath -buildvcs=false -ldflags="-s -w -buildid="`)
 - `$OUT_DIR/panda-connect/ui/` (browser entry, page, job controls, print review, native camera view, reader, upload client, player and English/German translations)
 - `$OUT_DIR/panda-connect/checksums.txt`
-- `$OUT_DIR/panda-connect-0.8.0.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
+- `$OUT_DIR/panda-connect-0.8.1.tar.gz` (sorted USTAR entries, no `./` prefix, `mtime=0`, `uid=gid=0`, gzip `mtime=0`)
 
 ## Driver endpoint options
 

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -147,8 +148,28 @@ func Inspect(ctx context.Context, archive []byte) (Slice, error) {
 		}
 		return result, ErrInvalidSlice
 	}
+	bedType, err := plateBedType(ctx, entries[strings.TrimSuffix(gcodeName, ".gcode")+".json"])
+	if err != nil {
+		return result, err
+	}
 	return Slice{Plate: plate, Model: "Bambu Lab X1 Carbon", Nozzle: info.nozzle,
-		Filaments: info.filaments, FilamentCount: filamentCount}, nil
+		Filaments: info.filaments, BedType: bedType, FilamentCount: filamentCount}, nil
+}
+
+// plateBedType returns the bed_type of the reviewed plate's own metadata member. It is an optional hint, so a missing,
+// oversized, ambiguous or unrecognized value yields "" and never refuses the slice. The only error is the context's.
+func plateBedType(ctx context.Context, file *zip.File) (string, error) {
+	var bedType string
+	if data, err := readMember(ctx, file); err == nil && checkJSON(data) == nil {
+		// A map matches the key exactly, where a struct field would also accept other capitalizations.
+		var object map[string]json.RawMessage
+		var value string
+		if json.Unmarshal(data, &object) == nil && json.Unmarshal(object["bed_type"], &value) == nil &&
+			slices.Contains(BedTypes, value) {
+			bedType = value
+		}
+	}
+	return bedType, ctx.Err()
 }
 
 type modelSettings struct {

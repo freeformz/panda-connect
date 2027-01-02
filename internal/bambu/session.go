@@ -264,6 +264,7 @@ func (s *Session) run() {
 					options := model.monitor
 					if s.x1cTelemetry != nil && model.product == X1CProductName {
 						options.JobPath, s.x1cMedia = s.x1cTelemetry(answer.identity.Firmware)
+						options.X1CStages = true // Only the X1C monitor sets x1cTelemetry.
 					}
 					parse = telemetry.NewStandard(options).Parse
 				}

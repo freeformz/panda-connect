@@ -15,6 +15,7 @@ type StandardOptions struct {
 	PackedTemps           bool
 	X1CAMS                bool
 	UnpackedChamberTemp   bool
+	X1CStages             bool // Publish the observed stg_cur history of the active job.
 	// JobPath, when set, maps a raw gcode_file to the only job path to publish, or reports false to publish none. Nil
 	// publishes the raw value without its leading slash, which is not a storage path.
 	JobPath func(raw string) (string, bool)
@@ -28,6 +29,7 @@ type Standard struct {
 	initialized                     bool
 	state, task, subtask, start, id string
 	x1c                             x1cAMS
+	stages                          x1cStages
 }
 
 // NewStandard creates a parser for one printer connection.
@@ -65,6 +67,7 @@ func (t *Standard) Parse(frame []byte) (patches []connectorapi.StatePatch, full,
 		Device json.RawMessage `json:"device"`
 		AMS    json.RawMessage `json:"ams"`
 		VTTray json.RawMessage `json:"vt_tray"`
+		Stage  json.RawMessage `json:"stg_cur"` // Raw, so that a malformed stage cannot reject the report.
 	}
 	if err = json.Unmarshal(envelope.Print, &p); err != nil {
 		return nil, false, false, err
@@ -212,6 +215,19 @@ func (t *Standard) Parse(frame []byte) (patches []connectorapi.StatePatch, full,
 		}
 	}
 	replace := full || oldID != t.id
+	if t.config.X1CStages {
+		var name, file string
+		if p.Name != nil {
+			name = *p.Name
+		}
+		if p.File != nil {
+			file = *p.File
+		}
+		identity := x1cStageIdentity{t.task, t.subtask, t.start, name, file}
+		if value, changed := t.stages.observe(t.id, t.state, identity, p.Stage, full); changed {
+			put(x1cStagesPath, value)
+		}
+	}
 	if t.id == "" {
 		if replace {
 			for _, path := range []string{connectorapi.JobIDPath, connectorapi.JobDisplayPath, connectorapi.JobPathPath,

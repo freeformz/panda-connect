@@ -21,6 +21,7 @@ const device = {
   vendor: 'Bambu Lab', model: 'X1 Carbon', retired: false, capability_epoch: 1, actions: ['observe', 'operate'],
   verbs: ['core.command.pause_print', 'core.command.resume_print', 'core.command.stop_print'],
 };
+const stages = { job_id: 'task:1', current: 9, recent: [2, 3, 11, 42, 9], truncated: true, seen: [3, 11, 9] };
 // The printer starts or stops printing; the page only learns of it from its next read.
 function setPrinting(on) {
   device.job = on ? { ...job, running: true } : null;
@@ -28,21 +29,43 @@ function setPrinting(on) {
     '/bambu/dispatch_enabled': true, '/bambu/controls_enabled': true, '/bambu/print_error': 0,
     '/bambu/hms': hms[params.get('hms')] ?? [], '/state': on ? 'PRINTING' : 'IDLE',
     '/bambu/gcode_state': on ? 'RUNNING' : 'IDLE',
-    ...(on ? { '/job/id': 'task:1', '/bambu/control_token': 'a'.repeat(32) } : {}),
+    ...(on ? { '/job/id': 'task:1', '/bambu/control_token': 'a'.repeat(32), '/bambu/stages': { ...stages } } : {}),
   };
 }
-setPrinting(params.get('state') === 'printing');
+// The same job has ended: its observations stay, without a current stage.
+function setFinished() {
+  setPrinting(true);
+  device.job = { ...job, state: 'FINISHED', running: false };
+  delete device.state['/bambu/control_token'];
+  Object.assign(device.state, { '/state': 'FINISHED', '/bambu/gcode_state': 'FINISH',
+    '/bambu/stages': { ...stages, current: null } });
+}
+if (params.get('state') === 'finished') setFinished();
+else setPrinting(params.get('state') === 'printing');
+// As the driver does, a newly known stage is also the latest transition.
+function setStage(current) {
+  const before = device.state['/bambu/stages'];
+  const recent = current === null || current === before.recent.at(-1) ? before.recent : [...before.recent, current];
+  device.state['/bambu/stages'] = { ...before, current, recent };
+}
+// The browser tab is hidden or returns.
+function setHidden(hidden) {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
 
 const calls = [];
 const json = (body, type = 'application/json', status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': type } });
 const transport = {
   pandaCamera: () => json({ enabled: true }, 'application/vnd.panda.camera+json'),
-  pandaJobThumbnail: () => json({ job_id: jobId, device_job_id: 'task:1', current: true, thumbnail_png: png }),
+  // With `thumbnail=none` the answer is a miss.
+  pandaJobThumbnail: () => json({ job_id: jobId, device_job_id: 'task:1', current: device.job.running,
+    thumbnail_png: params.get('thumbnail') === 'none' ? '' : png }),
   pandaDispatchReview: ({ body }) => json({
     token: 'b'.repeat(32), path: body.path, sha256: 'c'.repeat(64), thumbnail_png: png,
     size: files.find(file => `/${file.path}` === body.path).size,
-    slice: { plate: 1, model: 'Bambu Lab X1 Carbon', nozzle: '0.4', filaments: [
+    slice: { plate: 1, model: 'Bambu Lab X1 Carbon', nozzle: '0.4', bed_type: 'textured_plate', filaments: [
       { id: 1, material: 'PLA', color: '#112233' }] },
     sources: ['A1', 'A2'].map(label => ({ label, material: 'PLA', color: '#112233' })),
   }),
@@ -52,7 +75,13 @@ const transport = {
 const methods = {
   // Fresh copies, as from a server: a later change never reaches an object the page already holds.
   listDevices: () => ({ items: [structuredClone(device)], offset: 0, total: 1, limit: 100 }),
-  getDevice: () => structuredClone(device),
+  getDevice: () => {
+    if (fixture.failReads) throw new Error('synthetic read failure');
+    const read = structuredClone(device);
+    // Held on request, so that the answer arrives after the test has hidden the page.
+    if (fixture.holdReads) return new Promise(resolve => fixture.releaseRead = () => resolve(read));
+    return read;
+  },
   getDeviceJobs: () => ({ current: device.job ? { ...job } : null }),
   listDeviceStorages: () => ({ reported: true, items: [
     { mountpoint: '/sdcard', name: 'sdcard', read_only: false, type: 'Bambu local storage' }] }),
@@ -93,7 +122,7 @@ const host = {
 const shown = el => el.checkVisibility({ visibilityProperty: true }) && el.getBoundingClientRect().width > 0;
 const all = selector => [...document.querySelectorAll(selector)].filter(shown);
 window.fixture = {
-  calls, files, setPrinting,
+  calls, files, setPrinting, setFinished, setStage, setHidden,
   all,
   row: index => [...document.querySelectorAll('[role=radiogroup] label')]
     .find(label => label.textContent.includes(files[index].name)),

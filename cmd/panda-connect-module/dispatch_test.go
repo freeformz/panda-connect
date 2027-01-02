@@ -412,6 +412,62 @@ func TestDispatchFragmentRequiresOptions(t *testing.T) {
 	}
 }
 
+func TestDispatchFragmentBedTypeIsOptionalReviewOutput(t *testing.T) {
+	camera, err := cameraFragment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := dispatchFragment(camera)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routesapi.ParseFragment(raw); err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Components struct {
+			Schemas struct {
+				Review struct {
+					Properties struct {
+						Slice struct {
+							Required             []string `json:"required"`
+							AdditionalProperties any      `json:"additionalProperties"`
+							Properties           map[string]struct {
+								Type        string   `json:"type"`
+								Enum        []string `json:"enum"`
+								Description string   `json:"description"`
+							} `json:"properties"`
+						} `json:"slice"`
+					} `json:"properties"`
+				} `json:"Review"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatal(err)
+	}
+	slice := document.Components.Schemas.Review.Properties.Slice
+	bed := slice.Properties["bed_type"]
+	want := []string{"cool_plate", "eng_plate", "hot_plate", "textured_plate", "supertack_plate", "textured_cool_plate",
+		"3d_effect_plate"}
+	if bed.Type != "string" || !slices.Equal(bed.Enum, want) || bed.Description == "" ||
+		slices.Contains(slice.Required, "bed_type") || slice.AdditionalProperties != false {
+		t.Fatalf("slice schema = %+v", slice)
+	}
+	// The review body and the start request never take it.
+	if strings.Count(string(raw), `"bed_type"`) != 1 {
+		t.Fatalf("bed_type appears outside the review response: %s", raw)
+	}
+}
+
+func TestDispatchBedTypeIsNotAnInput(t *testing.T) {
+	dispatcher, code := dispatchTestStart(t,
+		`"bed_type":"textured_plate","options":{"timelapse":false,"bed_leveling":true,"flow_calibration":false},`)
+	if code != http.StatusBadRequest || len(dispatcher.starts) != 0 {
+		t.Fatalf("status %d, starts %d", code, len(dispatcher.starts))
+	}
+}
+
 const dispatchTestLensNotice = `[{"attr":201326848,"code":65540}]`
 
 // lensNoticeTestDevice is an otherwise safe device showing only the lens notice.

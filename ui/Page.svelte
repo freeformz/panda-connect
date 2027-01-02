@@ -4,8 +4,8 @@
   import { compareSlices, inspect, listPrinters, loadPreview } from './reader.js';
   import { controlAlert, controlsOutdated, readControls, sendControl } from './controls.js';
   import { uploadSlice, validFile } from './upload.js';
-  import { activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, occupied, printerStatus,
-    revokesReceipt, watchDevice } from './dispatch.js';
+  import { activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, observedStages, occupied,
+    printerStatus, revokesReceipt, watchDevice } from './dispatch.js';
   import Dispatch from './dispatch-view.js';
 
   let { host } = $props();
@@ -85,6 +85,10 @@
   let jobImage = $state.raw(null);
   let jobFleet = $state.raw(null);
   let thumbnails;
+  // The watch's last good read and the fleet row's job and state then. Stage observations come only from it.
+  let stageRead = $state.raw(null);
+  // Bumped whenever the page is hidden or returns: a read requested before that brings no stage observations.
+  let visibility = 0;
   // Whether the alert behind the controls status was the lone lens notice.
   let controlsLens = $state(false);
 
@@ -99,9 +103,23 @@
       live.state?.['/bambu/dispatch_enabled']]) : null;
   }
 
+  function fleetStage() {
+    const live = printer && host.fleet?.device?.(printer.id);
+    return live ? JSON.stringify([live.connected, live.retired, live.capability_epoch, live.state?.['/job/id'],
+      live.state?.['/state'], live.state?.['/bambu/gcode_state'], live.job?.id, live.job?.device_job_id,
+      live.job?.running]) : null;
+  }
+
+  // What was read before the page was hidden is not shown again; the watch's next read replaces it.
+  function forgetStages() {
+    visibility++;
+    stageRead = null;
+  }
+
   // Taken before a read starts, so a fleet change during the read still applies.
   function mark() {
-    return untrack(() => ({ order: ++reads, fleetKey: alertKey(fleetRow()), jobKey: fleetJob() }));
+    return untrack(() => ({ order: ++reads, fleetKey: alertKey(fleetRow()), jobKey: fleetJob(),
+      stageKey: fleetStage(), visibility }));
   }
 
   function observe(device, { order, fleetKey, jobKey }) {
@@ -136,11 +154,24 @@
       const watched = jobThumbnails(host, device, showJobThumbnail);
       thumbnails = watched;
       const stop = watchDevice(host, device, {
-        visible: () => !document.hidden && (root?.checkVisibility?.() ?? true), before: mark, onDevice: observe,
-        onStale: watched.clear,
+        visible: () => {
+          const shown = !document.hidden && (root?.checkVisibility?.() ?? true);
+          if (!shown) forgetStages();
+          return shown;
+        },
+        before: mark,
+        onDevice: (read, before) => {
+          observe(read, before);
+          if (before.visibility === visibility) stageRead = { device: read, key: before.stageKey };
+        },
+        onStale: () => {
+          stageRead = null;
+          watched.clear();
+        },
       });
       return () => {
         stop();
+        stageRead = null;
         watched.clear();
         if (thumbnails === watched) thumbnails = undefined;
       };
@@ -206,7 +237,21 @@
   const job = $derived(offline ? null : activeJob(latest, controlsSnapshot?.current?.display_name));
   const currentImage = $derived(shownJobImage?.current ? shownJobImage : null);
   const lastImage = $derived(shownJobImage && !shownJobImage.current ? shownJobImage : null);
-  const activeCard = $derived(!!(job || controlsReady || currentImage));
+  // A newer report naming another job or print state retires the watch's observations until its next read.
+  const stages = $derived.by(() => {
+    if (offline || !stageRead || stageRead.device.id !== printer?.id || stageRead.key !== fleetStage()) return null;
+    const read = observedStages(stageRead.device);
+    return read && (!latest || latest.state?.['/job/id'] === read.jobId
+      && latest.state['/bambu/gcode_state'] === read.gcode
+      && (latest.job?.device_job_id ?? read.jobId) === read.jobId) ? read : null;
+  });
+  // A fleet row that moves on, a disconnect included, drops the read for good: moving back never revives it.
+  $effect(() => {
+    if (stageRead && stageRead.key !== fleetStage()) stageRead = null;
+  });
+  const liveStages = $derived(stages?.active ? stages : null);
+  const lastStages = $derived(stages && !stages.active && !job ? stages : null);
+  const activeCard = $derived(!!(job || controlsReady || currentImage || liveStages));
   // These explain why a running job has no controls. Anything else then only asks for a new read.
   const explained = ['controlSent', 'controlsNotReady', 'controlsDisabled', 'controlsUnavailable', 'controlsTimeout',
     'controlsChanged', 'controlsRefused', 'controlsUncertain'];
@@ -239,6 +284,11 @@
     const name = device.name?.trim();
     if (name && name !== device.id) return name;
     return numbers.size === 1 ? 'X1 Carbon' : t('unnamed', { number: numbers.get(device.id) });
+  }
+
+  function stageName(code) {
+    if (code === null || code === 255) return t('stageUnknown');
+    return code <= 14 ? t(`stage_${code}`) : t('stageOther', { number: code });
   }
 
   function timeLeft(seconds) {
@@ -691,6 +741,8 @@
   });
 </script>
 
+<svelte:document onvisibilitychange={forgetStages} />
+
 <div class="browser" bind:this={root}>
   <header>
     <div class="identity">
@@ -803,14 +855,14 @@
 
   {#if activeCard}
     <section class="panel job active controls-panel"
-      aria-label={t(job || currentImage ? 'jobThumbnailCurrent' : 'printControlsTitle')}>
+      aria-label={t(job || currentImage || liveStages ? 'jobThumbnailCurrent' : 'printControlsTitle')}>
       <div class="job-main">
         {#if currentImage}
           <img data-job-thumbnail src={currentImage.url} alt={t('jobThumbnailCurrentAlt')}
             title={t('jobThumbnailNote')} onerror={() => showJobThumbnail(null)} />
         {/if}
         <div class="job-info">
-          {#if job || currentImage}
+          {#if job || currentImage || liveStages}
             <p class="tag">{t('jobThumbnailCurrent')}{job && job.progress !== null
               ? ` · ${t('jobProgress', { percent: job.progress })}` : ''}</p>
           {:else}
@@ -824,6 +876,10 @@
           {/if}
           {#if job && job.remaining}
             <p>{timeLeft(job.remaining)}</p>
+          {/if}
+          {#if liveStages}
+            <p data-stage-current data-code={liveStages.current}>
+              {t('stageCurrent', { stage: stageName(liveStages.current) })}</p>
           {/if}
         </div>
         {#if controlsReady}
@@ -844,6 +900,12 @@
           </div>
         {/if}
       </div>
+      {#if liveStages}
+        <div class="stages">
+          {@render stageSeen(liveStages)}
+          {@render stageHistory(liveStages)}
+        </div>
+      {/if}
       {#if controlsReady}
         <p class="guidance">{t('printControlsGuidance')}</p>
       {/if}
@@ -878,13 +940,20 @@
     </section>
   {/if}
 
-  {#if lastImage}
+  {#if lastImage || lastStages}
     <section class="panel job last" aria-label={t('jobThumbnailLast')}>
-      <img data-job-thumbnail src={lastImage.url} alt={t('jobThumbnailLastAlt')}
-        onerror={() => showJobThumbnail(null)} />
+      {#if lastImage}
+        <img data-job-thumbnail src={lastImage.url} alt={t('jobThumbnailLastAlt')}
+          onerror={() => showJobThumbnail(null)} />
+      {/if}
       <div class="job-info">
         <h2>{t('jobThumbnailLast')}</h2>
-        <p>{t('jobThumbnailNote')}</p>
+        {#if lastImage}
+          <p>{t('jobThumbnailNote')}</p>
+        {/if}
+        {#if lastStages}
+          {@render stageHistory(lastStages)}
+        {/if}
       </div>
     </section>
   {/if}
@@ -1022,6 +1091,34 @@
   {/if}
 </div>
 
+{#snippet stageSeen(observed)}
+  <p data-stage-seen>{observed.seen.length
+    ? t('stageSeen', { stages: observed.seen.map(stageName).join(', ') }) : t('stageSeenNone')}</p>
+{/snippet}
+
+<!-- A finished job keeps everything behind the disclosure; a running one already shows the key stages above it. -->
+{#snippet stageHistory(observed)}
+  <details class="stage-history" data-stage-history>
+    <summary>{t('stageHistory')}</summary>
+    {#if !observed.active}
+      {@render stageSeen(observed)}
+    {/if}
+    {#if observed.truncated}
+      <p>{t('stageTruncated')}</p>
+    {/if}
+    {#if observed.recent.length}
+      <ol aria-label={t('stageHistory')}>
+        {#each observed.recent as code}
+          <li data-code={code}>{stageName(code)}</li>
+        {/each}
+      </ol>
+    {:else}
+      <p>{t('stageHistoryEmpty')}</p>
+    {/if}
+    <p>{t('stageNote')}</p>
+  </details>
+{/snippet}
+
 {#snippet previewArea()}
   <div class="preview" aria-live="polite">
     {#if image}
@@ -1148,6 +1245,10 @@
   .job-info p, .guidance, .control-status { color: var(--muted-foreground, inherit); font-size: .875rem; }
   .job-info progress { display: block; width: 100%; height: .5rem; margin-block: .35rem;
     accent-color: var(--progress, var(--control-on, #4e81f8)); }
+  .stages { margin-top: .5rem; }
+  .stages > p, .stage-history { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .stage-history summary { padding-block: .35rem; }
+  .stage-history ol { margin: .25rem 0; padding-inline-start: 1.75rem; columns: 14rem; }
   .tag { font-size: .75rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase;
     color: var(--muted-foreground, inherit); }
   .guidance, .job .control-status, [data-controls-refresh] { margin-top: .5rem; }

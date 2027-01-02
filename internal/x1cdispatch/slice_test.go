@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
 type sliceArchiveOptions struct {
+	plate       int // 0 means plate 1
 	gcode       string
 	model       string
 	slice       string
@@ -40,19 +42,20 @@ func makeArchive(t *testing.T, options sliceArchiveOptions) []byte {
 		"[Content_Types].xml":            "<Types/>",
 		"3D/3dmodel.model":               "<model/>",
 		"_rels/.rels":                    "<Relationships/>",
-		"Metadata/plate_1.gcode":         options.gcode,
 		"Metadata/model_settings.config": options.model,
 		"Metadata/slice_info.config":     options.slice,
 	}
+	plate := "Metadata/plate_" + strconv.Itoa(max(options.plate, 1)) + ".gcode"
+	members[plate] = options.gcode
 	if options.project != "" {
 		members["Metadata/project_settings.config"] = options.project
 	}
 	if options.md5 {
 		sum := md5.Sum([]byte(options.gcode))
-		members["Metadata/plate_1.gcode.md5"] = hex.EncodeToString(sum[:])
+		members[plate+".md5"] = hex.EncodeToString(sum[:])
 	}
 	if options.md5Override != "" {
-		members["Metadata/plate_1.gcode.md5"] = options.md5Override
+		members[plate+".md5"] = options.md5Override
 	}
 	for name, data := range options.extra {
 		members[name] = data
@@ -277,6 +280,133 @@ func TestCheckJSONBoundsAndRejectsTrailingOrDuplicateValues(t *testing.T) {
 			t.Errorf("checkJSON(%q) succeeded", data)
 		}
 	}
+}
+
+// inspectWithMembers inspects the valid plate 1 archive with extra members added.
+func inspectWithMembers(t *testing.T, extra map[string]string) Slice {
+	t.Helper()
+	result, err := Inspect(context.Background(), makeArchive(t, sliceArchiveOptions{
+		gcode: "; curr_bed_type = Textured PEI Plate\nG1 X1\n", model: modelXML(), slice: sliceXML(), extra: extra,
+	}))
+	if err != nil {
+		t.Fatalf("optional plate metadata refused the slice: %v", err)
+	}
+	if result.Plate != 1 || len(result.Filaments) != 1 {
+		t.Fatalf("slice = %+v", result)
+	}
+	return result
+}
+
+func TestInspectReadsAllowedBedTypesFromPlateMetadata(t *testing.T) {
+	want := []string{"cool_plate", "eng_plate", "hot_plate", "textured_plate", "supertack_plate", "textured_cool_plate",
+		"3d_effect_plate"}
+	if !slices.Equal(BedTypes, want) {
+		t.Fatalf("BedTypes = %q", BedTypes)
+	}
+	for _, bedType := range want {
+		result := inspectWithMembers(t, map[string]string{
+			"Metadata/plate_1.json": `{"bbox_objects":[{"name":"part"}],"bed_type":"` + bedType + `","version":2}`,
+		})
+		data, err := json.Marshal(result)
+		if err != nil || result.BedType != bedType || !strings.Contains(string(data), `"bed_type":"`+bedType+`"`) {
+			t.Errorf("%s: slice JSON = %s, err=%v", bedType, data, err)
+		}
+	}
+}
+
+func TestInspectOmitsUnusableBedType(t *testing.T) {
+	for name, metadata := range map[string]string{
+		"empty member":      "",
+		"not JSON":          "bed_type=textured_plate",
+		"truncated":         `{"bed_type":"textured_plate"`,
+		"trailing value":    `{"bed_type":"textured_plate"} {}`,
+		"top-level array":   `[{"bed_type":"textured_plate"}]`,
+		"top-level null":    `null`,
+		"no key":            `{"version":2}`,
+		"nested only":       `{"settings":{"bed_type":"textured_plate"}}`,
+		"other key":         `{"curr_bed_type":"textured_plate"}`,
+		"capital key":       `{"Bed_Type":"textured_plate"}`,
+		"duplicate key":     `{"bed_type":"textured_plate","bed_type":"textured_plate"}`,
+		"conflicting key":   `{"bed_type":"textured_plate","bed_type":"cool_plate"}`,
+		"duplicate nested":  `{"bed_type":"textured_plate","a":{"b":1,"b":2}}`,
+		"null":              `{"bed_type":null}`,
+		"number":            `{"bed_type":1}`,
+		"array":             `{"bed_type":["textured_plate"]}`,
+		"object":            `{"bed_type":{"name":"textured_plate"}}`,
+		"empty":             `{"bed_type":""}`,
+		"unknown":           `{"bed_type":"glass_plate"}`,
+		"automatic":         `{"bed_type":"auto"}`,
+		"display name":      `{"bed_type":"Textured PEI Plate"}`,
+		"capital value":     `{"bed_type":"Textured_Plate"}`,
+		"padded value":      `{"bed_type":" textured_plate "}`,
+		"over byte budget":  `{"bed_type":"textured_plate","x":"` + strings.Repeat("x", maxMetadataBytes) + `"}`,
+		"over token budget": `{"bed_type":"textured_plate","x":[` + strings.Repeat("0,", maxJSONTokens) + `0]}`,
+		"over depth budget": `{"bed_type":"textured_plate","x":` + strings.Repeat("[", maxJSONDepth+1) +
+			strings.Repeat("]", maxJSONDepth+1) + `}`,
+	} {
+		result := inspectWithMembers(t, map[string]string{"Metadata/plate_1.json": metadata})
+		data, err := json.Marshal(result)
+		if err != nil || result.BedType != "" || strings.Contains(string(data), "bed_type") {
+			t.Errorf("%s: slice JSON = %s, err=%v", name, data, err)
+		}
+	}
+}
+
+func TestInspectReadsBedTypeOnlyFromTheReviewedPlate(t *testing.T) {
+	const textured = `{"bed_type":"textured_plate"}`
+	if result := inspectWithMembers(t, nil); result.BedType != "" {
+		t.Errorf("absent metadata: bed type %q", result.BedType)
+	}
+	for _, name := range []string{
+		"Metadata/plate_2.json", "Metadata/plate_01.json", "Metadata/plate_10.json", "Metadata/plate.json",
+		"Metadata/Plate_1.json", "metadata/plate_1.json", "Metadata/plate_1.JSON", "Metadata/plate_1.json.bak",
+		"Metadata/sub/plate_1.json", "plate_1.json", "Metadata/slice_info.json",
+	} {
+		if result := inspectWithMembers(t, map[string]string{name: textured}); result.BedType != "" {
+			t.Errorf("%s: bed type %q", name, result.BedType)
+		}
+	}
+	// Neither another plate nor the global project settings stand in for, or override, the reviewed plate.
+	result := inspectWithMembers(t, map[string]string{
+		"Metadata/plate_1.json": `{"bed_type":"cool_plate"}`, "Metadata/plate_2.json": textured,
+		"Metadata/project_settings.config": `{"curr_bed_type":"Textured PEI Plate","bed_type":"textured_plate"}`,
+	})
+	if result.BedType != "cool_plate" {
+		t.Errorf("bed type = %q, want cool_plate", result.BedType)
+	}
+
+	second := sliceArchiveOptions{
+		plate: 2, gcode: "G1 X1\n", md5: true,
+		model: strings.NewReplacer(`value="1"`, `value="2"`, "plate_1", "plate_2").Replace(modelXML()),
+		slice: strings.Replace(sliceXML(), `key="index" value="1"`, `key="index" value="2"`, 1),
+		extra: map[string]string{"Metadata/plate_1.json": textured, "Metadata/plate_2.json": `{"bed_type":"eng_plate"}`},
+	}
+	got, err := Inspect(context.Background(), makeArchive(t, second))
+	if err != nil || got.Plate != 2 || got.BedType != "eng_plate" {
+		t.Errorf("plate 2 slice = %+v, err=%v", got, err)
+	}
+}
+
+func TestPlateBedTypeHonoursCancellation(t *testing.T) {
+	archive := makeArchive(t, sliceArchiveOptions{
+		gcode: "G1 X1\n", extra: map[string]string{"Metadata/plate_1.json": `{"bed_type":"textured_plate"}`},
+	})
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, file := range reader.File {
+		if file.Name != "Metadata/plate_1.json" {
+			continue
+		}
+		if bedType, err := plateBedType(ctx, file); bedType != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("bed type = %q, err=%v", bedType, err)
+		}
+		return
+	}
+	t.Fatal("no plate metadata in the test archive")
 }
 
 func exactIdentityProject() string {

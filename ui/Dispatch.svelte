@@ -1,7 +1,7 @@
 <script>
   import { onMount, tick, untrack } from 'svelte';
-  import { dispatchAlert, occupied as atWork, readDispatchSnapshot, reviewDispatch, startDispatch, thumbnailBlob }
-    from './dispatch.js';
+  import { dispatchAlert, occupied as atWork, readDispatchSnapshot, reviewDispatch, slicedPlate, startDispatch,
+    thumbnailBlob } from './dispatch.js';
 
   let { host, printer, file, name = '', preview = undefined, blocked = false, occupied = false, revokeReceipt = true,
     onReview = () => {}, onView = () => {}, onLock = () => {}, onStarted = () => {} } = $props();
@@ -32,6 +32,7 @@
     && used.every(filament => selections[filament.id])
     && new Set(used.map(filament => selections[filament.id])).size === used.length);
   const used = $derived(review?.slice?.filaments ?? []);
+  const plate = $derived(slicedPlate(review));
   const sourceFor = filament => (review?.sources ?? []).filter(source => source.material === filament.material
     && (used.length === 1 || source.label !== 'external'));
   // From the first review request to the start's answer, only a picture of the reviewed bytes may be shown.
@@ -363,10 +364,13 @@
             </label>
           </div>
           <dl>
+            <div data-sliced-plate><dt>{t('dispatchSlicedPlate')}</dt>
+              <dd>{t(plate ? `bedType_${plate}` : 'bedTypeUnknown')}</dd></div>
             <div><dt>{t('dispatchBedType')}</dt><dd>{t('dispatchAuto')}</dd></div>
             <div><dt>{t('dispatchVibration')}</dt><dd>{t('dispatchOff')}</dd></div>
             <div><dt>{t('dispatchLayerInspection')}</dt><dd>{t('dispatchOff')}</dd></div>
           </dl>
+          <p class="dispatch-requests">{t('dispatchRequestNote')}</p>
         </fieldset>
         <p class="dispatch-reminder">{t('dispatchReminder')}</p>
         <label class="dispatch-bed">
@@ -428,7 +432,8 @@
   .dispatch legend + * { clear: both; }
   .dispatch-options { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-bottom: .5rem; }
   .dispatch-options label { display: flex; align-items: center; gap: .5rem; min-height: 2rem; cursor: pointer; }
-  .dispatch-reminder { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .dispatch-reminder, .dispatch-requests { color: var(--muted-foreground, inherit); font-size: .875rem; }
+  .dispatch-requests { margin-top: .65rem !important; }
   .dispatch-sources label { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: .35rem 0; }
   .dispatch-sources small { color: var(--muted-foreground, inherit); }
   .dispatch-sources small::before { display: inline-block; content: ''; width: .85rem; height: .85rem;

@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { controlAlert } from './controls.js';
 import {
-  activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, occupied, printerStatus,
-  readDispatchSnapshot, reviewDispatch, revokesReceipt, startDispatch, thumbnailBlob, watchDevice } from './dispatch.js';
+  activeJob, alertKey, currentDevices, dispatchAlert, hmsReport, jobThumbnails, observedStages, occupied, printerStatus,
+  readDispatchSnapshot, reviewDispatch, revokesReceipt, slicedPlate, startDispatch, thumbnailBlob, watchDevice }
+  from './dispatch.js';
 import { stoppedDevice, stoppedJobs, stoppedMutations } from './stopped.fixtures.mjs';
 
 const id = '12222222-3333-4444-8555-666666666666';
@@ -660,4 +661,94 @@ test('a running or unknown state and a running job all end review eligibility', 
     assert.equal(occupied({ state: { '/state': state } }), true);
   }
   assert.equal(occupied({ state: { '/state': 'IDLE' }, job: { running: true } }), true);
+});
+
+const stages = { job_id: 'task:7', current: 9, recent: [2, 3, 9], truncated: false, seen: [3, 9] };
+const staged = (state = {}, change = {}) => ({ ...device, state: { ...device.state, '/job/id': 'task:7',
+  '/state': 'PRINTING', '/bambu/gcode_state': 'RUNNING', '/bambu/stages': { ...stages, ...change }, ...state } });
+
+test('shows stages only for the exact job of a connected device that is running it or has just ended it', () => {
+  assert.deepEqual(observedStages(staged()), { jobId: 'task:7', gcode: 'RUNNING', active: true, current: 9,
+    recent: [2, 3, 9], seen: [3, 9], truncated: false });
+  const words = { PREPARE: ['BUSY'], RUNNING: ['PRINTING'], PAUSE: ['PAUSED'], FINISH: ['FINISHED'],
+    FAILED: ['ERROR', 'STOPPED'] };
+  const hosts = ['IDLE', 'BUSY', 'PRINTING', 'PAUSED', 'FINISHED', 'STOPPED', 'ERROR', 'UNKNOWN', undefined];
+  // Every other pairing of the two state words contradicts itself.
+  for (const gcode of [...Object.keys(words), 'IDLE', 'SLICING', undefined]) {
+    for (const host of hosts) {
+      const read = observedStages(staged({ '/state': host, '/bambu/gcode_state': gcode }));
+      const label = `${host} ${gcode}`;
+      if (!words[gcode]?.includes(host)) assert.equal(read, null, label);
+      else if (gcode === 'FINISH' || gcode === 'FAILED') {
+        assert.deepEqual([read.active, read.current, read.seen], [false, null, [3, 9]], label);
+      } else assert.deepEqual([read.active, read.current], [true, 9], label);
+    }
+  }
+  for (const state of [
+    { '/job/id': 'task:8' }, { '/job/id': null }, { '/job/id': '' }, { '/job/id': undefined },
+    { '/bambu/stages': null }, { '/bambu/stages': undefined }, { '/bambu/stages': [] },
+  ]) assert.equal(observedStages(staged(state)), null, JSON.stringify(state));
+  assert.equal(observedStages({ ...staged(), connected: false }), null);
+  assert.equal(observedStages(null), null);
+});
+
+test('a host job naming another device job hides its stages', () => {
+  for (const job of [undefined, null, {}, { device_job_id: null }, { device_job_id: 'task:7' }]) {
+    assert.equal(observedStages({ ...staged(), job }).current, 9, JSON.stringify(job));
+  }
+  for (const device_job_id of ['task:8', 'subtask:7', '', 7]) {
+    assert.equal(observedStages({ ...staged(), job: { device_job_id } }), null, JSON.stringify(device_job_id));
+  }
+});
+
+test('unknown stages stay unknown and malformed or contradictory observations are dropped whole', () => {
+  for (const current of [null, 255]) assert.equal(observedStages(staged({}, { current })).current, null);
+  for (const current of [0, 254]) {
+    assert.equal(observedStages(staged({}, { current, recent: [current] })).current, current);
+  }
+  assert.equal(observedStages(staged({}, { current: null, recent: [], seen: [] })).current, null);
+  const full = Array.from({ length: 32 }, (_, i) => i);
+  const long = { current: 31, recent: full, truncated: true, seen: [11, 10, 9, 3] };
+  assert.deepEqual(observedStages(staged({}, long)).recent, full);
+  for (const change of [
+    { current: -1 }, { current: 256 }, { current: 1.5 }, { current: '9' }, { current: undefined },
+    { current: 3 }, { current: 10 }, { recent: [] }, { recent: [9, 3] }, { current: undefined, recent: [] },
+    { recent: null }, { current: 31, recent: [...full, 31] }, { recent: [null, 9] }, { recent: ['3', 9] },
+    { recent: [255, 9] }, { current: null, recent: [9, 255] }, { current: 255, recent: [255] },
+    { seen: undefined }, { seen: [2] }, { seen: [3, 3] }, { seen: [3, 9, 10, 11, 3] }, { truncated: undefined },
+    { truncated: 'false' },
+  ]) assert.equal(observedStages(staged({}, change)), null, JSON.stringify(change));
+  // An ended job has no current stage, but a contradiction still counts against its report.
+  const ended = { '/state': 'FINISHED', '/bambu/gcode_state': 'FINISH' };
+  assert.equal(observedStages(staged(ended, { current: 3 })), null);
+});
+
+test('stage observations change no alert, eligibility or job display', async () => {
+  const api = setup({ deviceValue: { ...device, state: { ...device.state, '/bambu/stages': stages } } });
+  assert.equal((await readDispatchSnapshot(api.host, printer)).eligible, true);
+  assert.equal(occupied(staged({ '/state': 'IDLE' })), false);
+  assert.equal(alertKey(staged()), alertKey(staged({}, { current: 10 })));
+});
+
+test('names a sliced plate only by its exact value and never sends it back', async () => {
+  const known = ['cool_plate', 'eng_plate', 'hot_plate', 'textured_plate', 'supertack_plate', 'textured_cool_plate',
+    '3d_effect_plate'];
+  for (const bed_type of known) assert.equal(slicedPlate({ slice: { bed_type } }), bed_type);
+  for (const bed_type of [undefined, null, '', 'auto', 'Textured_Plate', ' hot_plate', 7, ['hot_plate']]) {
+    assert.equal(slicedPlate({ slice: { bed_type } }), null, String(bed_type));
+  }
+  assert.equal(slicedPlate(null), null);
+
+  // Neither a named plate nor an unusable value changes what is reviewed or started.
+  for (const bed_type of ['textured_plate', 'something else']) {
+    const sliced = { ...review, slice: { ...review.slice, bed_type } };
+    const api = setup({ posts: [response(sliced), response({ job_id: 'new-job' })] });
+    const before = await readDispatchSnapshot(api.host, printer);
+    const checked = await reviewDispatch(api.host, printer, file, before);
+    assert.deepEqual(checked, sliced);
+    await rejects(startDispatch(api.host, printer, checked, [{ id: 1, source: 'A1' }], options, before),
+      'dispatchUncertain');
+    assert.deepEqual(api.calls.filter(call => call.method === 'post').at(-1).request.body, { token: review.token,
+      sha256: review.sha256, plate: 1, selections: [{ id: 1, source: 'A1' }], options, confirm: 'start' });
+  }
 });
